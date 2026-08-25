@@ -1,0 +1,15 @@
+self-hosted-runner:
+  labels:
+    - uat
+    - homelab
+    - phpnomad-jit
+    - phpnomad-job-missing-sibling-contract
+    - phpnomad-job-phpstan-8-2-current
+    - phpnomad-job-phpstan-8-2-lowest
+    - phpnomad-job-phpstan-8-3-current
+    - phpnomad-job-phpstan-8-3-lowest
+    - phpnomad-job-phpunit-8-2-current
+    - phpnomad-job-phpunit-8-2-lowest
+    - phpnomad-job-phpunit-8-3-current
+    - phpnomad-job-phpunit-8-3-lowest
+    - phpnomad-job-unrelated-static-error-contract

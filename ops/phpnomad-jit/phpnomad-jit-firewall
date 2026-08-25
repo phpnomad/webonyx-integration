@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+bridge=phpnomad-jit0
+
+if ! /usr/sbin/iptables -w -C DOCKER-USER -i "$bridge" -j ACCEPT 2>/dev/null; then
+  /usr/sbin/iptables -w -I DOCKER-USER 1 -i "$bridge" -j ACCEPT
+fi
+
+if ! /usr/sbin/iptables -w -C DOCKER-USER -o "$bridge" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+  /usr/sbin/iptables -w -I DOCKER-USER 2 -o "$bridge" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+fi

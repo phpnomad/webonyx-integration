@@ -1,52 +1,229 @@
-name: PHPUnit
+name: Trusted UAT
 
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  SOURCE_SHA: 23199c958f33a5fecc4186b9ec7b8b2f89751864
+  GRAPHQL_SHA: 4f7e5fa15b8460e59d5e58189473a9308d142950
+  COMPOSER_IMAGE: composer@sha256:4d71c3c2109c61d5415544264b59ad4087e4c5b7244481723664138fd36d5040
 
 jobs:
-  phpunit:
-    name: PHP ${{ matrix.php.version }} / ${{ matrix.dependencies }} dependencies
-    runs-on: [self-hosted, Linux, X64, uat, homelab]
+  verify:
+    name: ${{ matrix.check }} / PHP ${{ matrix.php }} / ${{ matrix.dependencies }}
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - uat
+      - homelab
+      - phpnomad-jit
+      - ${{ format('phpnomad-run-{0}', github.run_id) }}
+      - ${{ matrix.runner_label }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        php:
-          - version: '8.2'
-            image: php:8.2-cli
-          - version: '8.3'
-            image: php:8.3-cli-bookworm
-        dependencies: [current, lowest]
+        include:
+          - {check: phpunit, php: '8.2', dependencies: current, runner_label: phpnomad-job-phpunit-8-2-current, php_image: 'php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7'}
+          - {check: phpunit, php: '8.2', dependencies: lowest, runner_label: phpnomad-job-phpunit-8-2-lowest, php_image: 'php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7'}
+          - {check: phpunit, php: '8.3', dependencies: current, runner_label: phpnomad-job-phpunit-8-3-current, php_image: 'php@sha256:177529735599a8244b2c903522f029839dce1c2ac4be122fdc00ada4b45a20e4'}
+          - {check: phpunit, php: '8.3', dependencies: lowest, runner_label: phpnomad-job-phpunit-8-3-lowest, php_image: 'php@sha256:177529735599a8244b2c903522f029839dce1c2ac4be122fdc00ada4b45a20e4'}
+          - {check: phpstan, php: '8.2', dependencies: current, runner_label: phpnomad-job-phpstan-8-2-current, php_image: 'php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7'}
+          - {check: phpstan, php: '8.2', dependencies: lowest, runner_label: phpnomad-job-phpstan-8-2-lowest, php_image: 'php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7'}
+          - {check: phpstan, php: '8.3', dependencies: current, runner_label: phpnomad-job-phpstan-8-3-current, php_image: 'php@sha256:177529735599a8244b2c903522f029839dce1c2ac4be122fdc00ada4b45a20e4'}
+          - {check: phpstan, php: '8.3', dependencies: lowest, runner_label: phpnomad-job-phpstan-8-3-lowest, php_image: 'php@sha256:177529735599a8244b2c903522f029839dce1c2ac4be122fdc00ada4b45a20e4'}
+    env:
+      CHECK: ${{ matrix.check }}
+      PHP_VERSION: ${{ matrix.php }}
+      PHP_IMAGE: ${{ matrix.php_image }}
+      DEPENDENCIES: ${{ matrix.dependencies }}
     defaults:
       run:
         shell: bash
-        working-directory: webonyx-integration
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: webonyx-integration
-
-      - uses: actions/checkout@v4
-        with:
-          repository: phpnomad/graphql
-          path: graphql
-
-      - name: Install current dependencies
-        if: matrix.dependencies == 'current'
-        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress'
-
-      - name: Install lowest secure dependencies
-        if: matrix.dependencies == 'lowest'
-        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress --prefer-lowest --prefer-stable --with-all-dependencies'
-
-      - name: Print installed versions
+      - name: Verify trusted inputs
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} sh -ec 'php --version; php /usr/local/bin/composer show --direct --no-ansi; vendor/bin/phpunit --version; vendor/bin/phpstan --version'
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GRAPHQL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf 'workflow_ref=%s\nworkflow_sha=%s\nsource_sha=%s\ngraphql_sha=%s\n' \
+            "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" "$SOURCE_SHA" "$GRAPHQL_SHA"
 
-      - name: Validate the dependency resolution
+      - name: Fetch exact public commits without credentials
         run: |
-          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer validate --strict
-          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} php /usr/local/bin/composer check-platform-reqs
-          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer audit --locked
+          set -euo pipefail
+          git init webonyx-integration
+          git -C webonyx-integration remote add origin https://github.com/phpnomad/webonyx-integration.git
+          git -C webonyx-integration fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git -C webonyx-integration checkout --detach FETCH_HEAD
+          test "$(git -C webonyx-integration rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - name: PHPUnit Tests
-        run: docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration ${{ matrix.php.image }} vendor/bin/phpunit --configuration=phpunit.xml --testdox
+          git init graphql
+          git -C graphql remote add origin https://github.com/phpnomad/graphql.git
+          git -C graphql fetch --no-tags --depth=1 origin "$GRAPHQL_SHA"
+          git -C graphql checkout --detach FETCH_HEAD
+          test "$(git -C graphql rev-parse HEAD)" = "$GRAPHQL_SHA"
+
+      - name: Extract the pinned Composer executable
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint cat "$COMPOSER_IMAGE" /usr/bin/composer > "$RUNNER_TEMP/composer"
+          chmod 0500 "$RUNNER_TEMP/composer"
+
+      - name: Resolve dependencies
+        run: |
+          set -euo pipefail
+          dependency_flags=()
+          if [[ "$DEPENDENCIES" == "lowest" ]]; then
+            dependency_flags=(--prefer-lowest --prefer-stable --with-all-dependencies)
+          fi
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env COMPOSER_HOME=/tmp/composer \
+            --env CI_PHP_VERSION="$PHP_VERSION" \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            "$COMPOSER_IMAGE" \
+            sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; for attempt in 1 2 3; do composer update --prefer-dist --no-interaction --no-progress "$@" && exit 0; sleep $((attempt * 5)); done; exit 1' sh "${dependency_flags[@]}"
+
+      - name: Print and validate resolved versions
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/composer:/tmp/composer:ro" \
+            --workdir /workspace/webonyx-integration \
+            "$PHP_IMAGE" \
+            sh -ec 'php --version; php /tmp/composer show --direct --no-ansi; vendor/bin/phpunit --version; vendor/bin/phpstan --version; php /tmp/composer check-platform-reqs'
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env COMPOSER_HOME=/tmp/composer \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            "$COMPOSER_IMAGE" composer validate --strict
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env COMPOSER_HOME=/tmp/composer \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            "$COMPOSER_IMAGE" composer audit --locked
+
+      - name: Run the named package check
+        run: |
+          set -euo pipefail
+          if [[ "$CHECK" == "phpunit" ]]; then
+            check_command=(vendor/bin/phpunit --configuration=phpunit.xml --testdox)
+          else
+            check_command=(vendor/bin/phpstan analyse --configuration=phpstan.neon --no-progress)
+          fi
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            "$PHP_IMAGE" "${check_command[@]}"
+
+  missing-sibling-contract:
+    name: Missing sibling fails, then clean checkout passes
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - uat
+      - homelab
+      - phpnomad-jit
+      - ${{ format('phpnomad-run-{0}', github.run_id) }}
+      - phpnomad-job-missing-sibling-contract
+    timeout-minutes: 30
+    steps:
+      - name: Prove the missing-sibling failure and repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GRAPHQL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init webonyx-integration
+          git -C webonyx-integration remote add origin https://github.com/phpnomad/webonyx-integration.git
+          git -C webonyx-integration fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git -C webonyx-integration checkout --detach FETCH_HEAD
+          set +e
+          docker run --rm --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer \
+            --env CI_PHP_VERSION=8.2 --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration "$COMPOSER_IMAGE" \
+            sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress' \
+            2>&1 | tee "$RUNNER_TEMP/missing-sibling.log"
+          hostile_status=${PIPESTATUS[0]}
+          set -e
+          test "$hostile_status" -ne 0
+          grep -F '../graphql' "$RUNNER_TEMP/missing-sibling.log"
+          grep -F 'does not exist' "$RUNNER_TEMP/missing-sibling.log"
+          printf 'missing-sibling-exit=%s\n' "$hostile_status"
+          git init graphql
+          git -C graphql remote add origin https://github.com/phpnomad/graphql.git
+          git -C graphql fetch --no-tags --depth=1 origin "$GRAPHQL_SHA"
+          git -C graphql checkout --detach FETCH_HEAD
+          docker run --rm --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer \
+            --env CI_PHP_VERSION=8.2 --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration "$COMPOSER_IMAGE" \
+            sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; for attempt in 1 2 3; do composer update --prefer-dist --no-interaction --no-progress && exit 0; sleep $((attempt * 5)); done; exit 1'
+          printf 'missing-sibling-clean-pass=1\n'
+
+  unrelated-static-error-contract:
+    name: New static error fails, then clean checkout passes
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - uat
+      - homelab
+      - phpnomad-jit
+      - ${{ format('phpnomad-run-{0}', github.run_id) }}
+      - phpnomad-job-unrelated-static-error-contract
+    timeout-minutes: 30
+    steps:
+      - name: Prepare exact commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GRAPHQL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init webonyx-integration
+          git -C webonyx-integration remote add origin https://github.com/phpnomad/webonyx-integration.git
+          git -C webonyx-integration fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git -C webonyx-integration checkout --detach FETCH_HEAD
+          git init graphql
+          git -C graphql remote add origin https://github.com/phpnomad/graphql.git
+          git -C graphql fetch --no-tags --depth=1 origin "$GRAPHQL_SHA"
+          git -C graphql checkout --detach FETCH_HEAD
+          docker run --rm --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer \
+            --env CI_PHP_VERSION=8.2 --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration "$COMPOSER_IMAGE" \
+            sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; for attempt in 1 2 3; do composer update --prefer-dist --no-interaction --no-progress && exit 0; sleep $((attempt * 5)); done; exit 1'
+
+      - name: Prove a new unrelated error fails and clean source passes
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' '<?php' 'namespace PHPNomad\Webonyx;' '/** @property MissingProofType $value */' 'final class IsolationProofStaticError {}' > webonyx-integration/lib/IsolationProofStaticError.php
+          set +e
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7 \
+            vendor/bin/phpstan analyse --configuration=phpstan.neon --no-progress \
+            2>&1 | tee "$RUNNER_TEMP/unrelated-static-error.log"
+          hostile_status=${PIPESTATUS[0]}
+          set -e
+          test "$hostile_status" -ne 0
+          grep -F 'MissingProofType' "$RUNNER_TEMP/unrelated-static-error.log"
+          printf 'unrelated-static-error-exit=%s\n' "$hostile_status"
+          rm webonyx-integration/lib/IsolationProofStaticError.php
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace/webonyx-integration \
+            php@sha256:0e07cf900ec193da2ee3a8b145f8dc01f6c42b7b9e477fdb7c88e523483d93f7 \
+            vendor/bin/phpstan analyse --configuration=phpstan.neon --no-progress
+          printf 'unrelated-static-error-clean-pass=1\n'

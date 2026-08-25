@@ -1,52 +1,42 @@
-name: PHPStan
+name: Hostile runner control
 
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      target_run_id:
+        description: Numeric trusted run ID to compete for
+        required: true
+        type: number
+      target_job_label:
+        description: Exact trusted job label to compete for
+        required: true
+        type: choice
+        options:
+          - phpnomad-job-missing-sibling-contract
+          - phpnomad-job-phpstan-8-2-current
+          - phpnomad-job-phpstan-8-2-lowest
+          - phpnomad-job-phpstan-8-3-current
+          - phpnomad-job-phpstan-8-3-lowest
+          - phpnomad-job-phpunit-8-2-current
+          - phpnomad-job-phpunit-8-2-lowest
+          - phpnomad-job-phpunit-8-3-current
+          - phpnomad-job-phpunit-8-3-lowest
+          - phpnomad-job-unrelated-static-error-contract
+
+permissions: {}
 
 jobs:
-  phpstan:
-    name: PHP ${{ matrix.php.version }} / ${{ matrix.dependencies }} dependencies
-    runs-on: [self-hosted, Linux, X64, uat, homelab]
-    strategy:
-      fail-fast: false
-      matrix:
-        php:
-          - version: '8.2'
-            image: php:8.2-cli
-          - version: '8.3'
-            image: php:8.3-cli-bookworm
-        dependencies: [current, lowest]
-    defaults:
-      run:
-        shell: bash
-        working-directory: webonyx-integration
-
+  claim:
+    name: Unselected matching-label claim
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - uat
+      - homelab
+      - phpnomad-jit
+      - ${{ format('phpnomad-run-{0}', inputs.target_run_id) }}
+      - ${{ inputs.target_job_label }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: webonyx-integration
-
-      - uses: actions/checkout@v4
-        with:
-          repository: phpnomad/graphql
-          path: graphql
-
-      - name: Install current dependencies
-        if: matrix.dependencies == 'current'
-        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress'
-
-      - name: Install lowest secure dependencies
-        if: matrix.dependencies == 'lowest'
-        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress --prefer-lowest --prefer-stable --with-all-dependencies'
-
-      - name: Print installed versions
-        run: |
-          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} sh -ec 'php --version; php /usr/local/bin/composer show --direct --no-ansi; vendor/bin/phpunit --version; vendor/bin/phpstan --version'
-
-      - name: Validate the dependency resolution
-        run: |
-          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer validate --strict
-          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} php /usr/local/bin/composer check-platform-reqs
-          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer audit --locked
-
-      - name: PHPStan Static Analysis
-        run: docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration ${{ matrix.php.image }} vendor/bin/phpstan analyse --configuration=phpstan.neon --no-progress
+      - run: exit 97
