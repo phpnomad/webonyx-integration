@@ -1194,6 +1194,69 @@ class CredentialEvidenceTest(unittest.TestCase):
         self.assertNotIn("relay-secret", audit)
         self.assertNotIn("public-secret", audit)
 
+    def test_live_scope_failure_revokes_both_validated_credentials(self):
+        relay_evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        public_evidence = self.evidence(
+            controller.REPOSITORY,
+            controller.REPOSITORY_ID,
+            controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            relay_token, relay_json = self.files(
+                directory, "relay", "relay-secret", relay_evidence
+            )
+            public_token, public_json = self.files(
+                directory, "public", "public-secret", public_evidence
+            )
+            request = {
+                "relay_token_file": relay_token,
+                "relay_evidence_file": relay_json,
+                "public_token_file": public_token,
+                "public_evidence_file": public_json,
+            }
+            with mock.patch.object(
+                controller.RelayGitHub,
+                "installation_repositories",
+                return_value=[
+                    {
+                        "id": controller.RELAY_REPOSITORY_ID,
+                        "full_name": controller.RELAY_REPOSITORY,
+                    }
+                ],
+            ), mock.patch.object(
+                controller.PublicGitHub,
+                "installation_repositories",
+                return_value=[
+                    {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY},
+                    {
+                        "id": controller.RELAY_REPOSITORY_ID,
+                        "full_name": controller.RELAY_REPOSITORY,
+                    },
+                ],
+            ), mock.patch.object(
+                controller.RelayGitHub,
+                "revoke_and_verify",
+                return_value={"delete_status": 204, "verification_status": 401},
+            ) as relay_revoke, mock.patch.object(
+                controller.PublicGitHub,
+                "revoke_and_verify",
+                return_value={"delete_status": 204, "verification_status": 401},
+            ) as public_revoke, self.assertRaisesRegex(
+                controller.ControllerError, "live repository readback"
+            ):
+                controller.prepare_relay_credentials(
+                    request, pathlib.Path(directory), now=self.NOW
+                )
+
+            self.assertFalse(relay_token.exists())
+            self.assertFalse(public_token.exists())
+            relay_revoke.assert_called_once_with()
+            public_revoke.assert_called_once_with()
+
     def test_clients_expose_no_cross_repository_privileged_method(self):
         relay = controller.RelayGitHub("relay-secret")
         public = controller.PublicGitHub("public-secret")
@@ -1259,6 +1322,7 @@ class CredentialEvidenceTest(unittest.TestCase):
             readback, {"delete_status": 204, "verification_status": 401}
         )
         self.assertEqual(urlopen.call_count, 2)
+        denied.close()
 
 
 class CleanupTest(unittest.TestCase):

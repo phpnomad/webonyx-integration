@@ -1449,36 +1449,46 @@ def prepare_relay_credentials(
         raise ControllerError("Relay and public credentials reuse one token value")
     relay_github = RelayGitHub(relay_credential["token"])
     public_github = PublicGitHub(public_credential["token"])
-    for credential, github in (
-        (relay_credential, relay_github),
-        (public_credential, public_github),
-    ):
-        live_repositories = validate_credential_repository_readback(
-            credential["role"],
-            github.installation_repositories(),
-            credential["repository"],
-            credential["repository_id"],
-        )
-        append_summary(
-            log_root / "credentials.jsonl",
-            {
-                "phase": "preflight",
-                "role": credential["role"],
-                "credential_type": CREDENTIAL_TYPE,
-                "repository_readback": live_repositories,
-                "permissions": credential["permissions"],
-                "expires_at": credential["expires_at"],
-                "token_file": credential["token_file"],
-                "evidence_file": credential["evidence_file"],
-                "revocation": credential["revocation"],
-            },
-        )
-    return {
+    state = {
         "relay": relay_credential,
         "public": public_credential,
         "relay_github": relay_github,
         "public_github": public_github,
     }
+    try:
+        for credential, github in (
+            (relay_credential, relay_github),
+            (public_credential, public_github),
+        ):
+            live_repositories = validate_credential_repository_readback(
+                credential["role"],
+                github.installation_repositories(),
+                credential["repository"],
+                credential["repository_id"],
+            )
+            append_summary(
+                log_root / "credentials.jsonl",
+                {
+                    "phase": "preflight",
+                    "role": credential["role"],
+                    "credential_type": CREDENTIAL_TYPE,
+                    "repository_readback": live_repositories,
+                    "permissions": credential["permissions"],
+                    "expires_at": credential["expires_at"],
+                    "token_file": credential["token_file"],
+                    "evidence_file": credential["evidence_file"],
+                    "revocation": credential["revocation"],
+                },
+            )
+    except BaseException as error:
+        try:
+            revoke_relay_credentials(state, log_root)
+        except BaseException as cleanup_error:
+            raise ControllerError(
+                f"Credential preflight failed ({error}); revocation also failed ({cleanup_error})"
+            ) from cleanup_error
+        raise
+    return state
 
 
 def revoke_relay_credentials(state: dict, log_root: pathlib.Path) -> None:
