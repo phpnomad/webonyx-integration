@@ -1027,10 +1027,16 @@ class CredentialEvidenceTest(unittest.TestCase):
         return token_path, evidence_path
 
     def load_relay(self, token_path, evidence_path):
+        cleanup = controller.RelayCredentialCleanup(evidence_path.parent)
+        handle = cleanup.register_token("relay", token_path)
+        evidence_text, evidence_file = controller.secure_file_readback(
+            evidence_path, "relay credential evidence file"
+        )
         return controller.load_credential(
             "relay",
-            token_path,
-            evidence_path,
+            handle,
+            evidence_text,
+            evidence_file,
             controller.RELAY_REPOSITORY,
             controller.RELAY_REPOSITORY_ID,
             controller.RELAY_CREDENTIAL_PERMISSIONS,
@@ -1129,95 +1135,251 @@ class CredentialEvidenceTest(unittest.TestCase):
                 controller.RELAY_REPOSITORY_ID,
             )
 
-    def test_prepare_rejects_token_value_reuse_across_distinct_files(self):
-        relay_evidence = self.evidence(
+    def exact_request(
+        self,
+        directory,
+        *,
+        relay_token="relay-secret",
+        public_token="public-secret",
+        relay_evidence=None,
+        public_evidence=None,
+    ):
+        relay_evidence = relay_evidence or self.evidence(
             controller.RELAY_REPOSITORY,
             controller.RELAY_REPOSITORY_ID,
             controller.RELAY_CREDENTIAL_PERMISSIONS,
         )
-        public_evidence = self.evidence(
+        public_evidence = public_evidence or self.evidence(
             controller.REPOSITORY,
             controller.REPOSITORY_ID,
             controller.PUBLIC_CREDENTIAL_PERMISSIONS,
         )
-        with tempfile.TemporaryDirectory() as directory:
-            relay_token, relay_json = self.files(directory, "relay", "same-secret", relay_evidence)
-            public_token, public_json = self.files(directory, "public", "same-secret", public_evidence)
-            request = {
-                "relay_token_file": relay_token,
-                "relay_evidence_file": relay_json,
-                "public_token_file": public_token,
-                "public_evidence_file": public_json,
-            }
-            with self.assertRaisesRegex(controller.ControllerError, "reuse one token value"):
-                controller.prepare_relay_credentials(
-                    request, pathlib.Path(directory), now=self.NOW
-                )
+        relay_path, relay_json = self.files(
+            directory, "relay", relay_token, relay_evidence
+        )
+        public_path, public_json = self.files(
+            directory, "public", public_token, public_evidence
+        )
+        return {
+            "relay_token_file": relay_path,
+            "relay_evidence_file": relay_json,
+            "public_token_file": public_path,
+            "public_evidence_file": public_json,
+        }
 
-    def test_prepare_builds_distinct_clients_and_preserves_safe_readbacks(self):
-        relay_evidence = self.evidence(
-            controller.RELAY_REPOSITORY,
-            controller.RELAY_REPOSITORY_ID,
+    def assert_cleanup_failure(
+        self,
+        request,
+        directory,
+        message,
+        expected_revocations,
+        *,
+        relay_repositories=None,
+        public_repositories=None,
+    ):
+        cleanup = controller.RelayCredentialCleanup(pathlib.Path(directory))
+        relay_repositories = relay_repositories or [
+            {
+                "id": controller.RELAY_REPOSITORY_ID,
+                "full_name": controller.RELAY_REPOSITORY,
+            }
+        ]
+        public_repositories = public_repositories or [
+            {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}
+        ]
+        with mock.patch.object(
+            controller, "RelayCredentialCleanup", return_value=cleanup
+        ), mock.patch.object(
+            controller.GitHubTransport,
+            "revoke_and_verify",
+            return_value={"delete_status": 204, "verification_status": 401},
+        ) as revoke, mock.patch.object(
+            controller.RelayGitHub,
+            "installation_repositories",
+            return_value=relay_repositories,
+        ), mock.patch.object(
+            controller.PublicGitHub,
+            "installation_repositories",
+            return_value=public_repositories,
+        ), self.assertRaisesRegex(controller.ControllerError, message):
+            controller.run_relay_with_cleanup(
+                request,
+                pathlib.Path(directory),
+                lambda _state: self.fail("Rejected credentials reached proof work"),
+                now=self.NOW,
+            )
+
+        self.assertEqual(revoke.call_count, expected_revocations)
+        for handle in cleanup.handles:
+            self.assertEqual(handle["token"], "")
+            self.assertEqual(handle["revoker"].token, "")
+            for target in handle["memory_targets"]:
+                self.assertEqual(
+                    target.get("token") if isinstance(target, dict) else target.token,
+                    "",
+                )
+        for path in {
+            request["relay_token_file"], request["public_token_file"]
+        }:
+            self.assertFalse(path.exists())
+
+    def test_outer_boundary_revokes_after_failure_loading_second_evidence_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory)
+            request["public_evidence_file"].chmod(0o640)
+            self.assert_cleanup_failure(
+                request, directory, "exact mode 0600", expected_revocations=2
+            )
+
+    def test_outer_boundary_revokes_after_invalid_second_permissions(self):
+        public_evidence = self.evidence(
+            controller.REPOSITORY,
+            controller.REPOSITORY_ID,
             controller.RELAY_CREDENTIAL_PERMISSIONS,
         )
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory, public_evidence=public_evidence)
+            self.assert_cleanup_failure(
+                request, directory, "permissions are not exact", expected_revocations=2
+            )
+
+    def test_outer_boundary_revokes_after_invalid_second_expiry(self):
         public_evidence = self.evidence(
             controller.REPOSITORY,
             controller.REPOSITORY_ID,
             controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+            minutes=5,
         )
         with tempfile.TemporaryDirectory() as directory:
-            relay_token, relay_json = self.files(directory, "relay", "relay-secret", relay_evidence)
-            public_token, public_json = self.files(directory, "public", "public-secret", public_evidence)
-            request = {
-                "relay_token_file": relay_token,
-                "relay_evidence_file": relay_json,
-                "public_token_file": public_token,
-                "public_evidence_file": public_json,
-            }
+            request = self.exact_request(directory, public_evidence=public_evidence)
+            self.assert_cleanup_failure(
+                request, directory, "45-to-65-minute", expected_revocations=2
+            )
+
+    def test_outer_boundary_preserves_primary_rejection_and_reports_cleanup_failure(self):
+        public_evidence = self.evidence(
+            controller.REPOSITORY,
+            controller.REPOSITORY_ID,
+            controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+            minutes=5,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory, public_evidence=public_evidence)
+            cleanup = controller.RelayCredentialCleanup(pathlib.Path(directory))
             with mock.patch.object(
-                controller.RelayGitHub,
-                "installation_repositories",
-                return_value=[{"id": controller.RELAY_REPOSITORY_ID, "full_name": controller.RELAY_REPOSITORY}],
+                controller, "RelayCredentialCleanup", return_value=cleanup
             ), mock.patch.object(
-                controller.PublicGitHub,
-                "installation_repositories",
-                return_value=[{"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}],
+                controller.GitHubTransport,
+                "revoke_and_verify",
+                side_effect=controller.ControllerError("revocation unavailable"),
+            ) as revoke, self.assertRaisesRegex(
+                controller.ControllerError,
+                "45-to-65-minute.*credential cleanup also failed.*revocation unavailable",
             ):
-                state = controller.prepare_relay_credentials(
-                    request, pathlib.Path(directory), now=self.NOW
+                controller.run_relay_with_cleanup(
+                    request,
+                    pathlib.Path(directory),
+                    lambda _state: self.fail("Rejected credentials reached proof work"),
+                    now=self.NOW,
                 )
-                audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(encoding="utf-8")
 
-        self.assertIsInstance(state["relay_github"], controller.RelayGitHub)
-        self.assertIsInstance(state["public_github"], controller.PublicGitHub)
-        self.assertNotEqual(state["relay_github"].token, state["public_github"].token)
-        self.assertNotIn("relay-secret", audit)
-        self.assertNotIn("public-secret", audit)
+            self.assertEqual(revoke.call_count, 2)
+            self.assertFalse(request["relay_token_file"].exists())
+            self.assertFalse(request["public_token_file"].exists())
+            for handle in cleanup.handles:
+                self.assertEqual(handle["token"], "")
+                self.assertEqual(handle["revoker"].token, "")
+
+    def test_outer_boundary_revokes_duplicate_token_path_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory)
+            request["public_token_file"] = request["relay_token_file"]
+            self.assert_cleanup_failure(
+                request, directory, "reuse one token file", expected_revocations=1
+            )
+
+    def test_outer_boundary_revokes_after_duplicate_evidence_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory)
+            request["public_evidence_file"] = request["relay_evidence_file"]
+            self.assert_cleanup_failure(
+                request, directory, "reuse one evidence file", expected_revocations=2
+            )
+
+    def test_outer_boundary_revokes_duplicate_token_value_once_and_removes_both_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(
+                directory, relay_token="same-secret", public_token="same-secret"
+            )
+            self.assert_cleanup_failure(
+                request, directory, "reuse one token value", expected_revocations=1
+            )
+
+    def test_prepare_rejects_token_value_reuse_across_distinct_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(
+                directory, relay_token="same-secret", public_token="same-secret"
+            )
+            self.assert_cleanup_failure(
+                request, directory, "reuse one token value", expected_revocations=1
+            )
+
+    def test_outer_boundary_revokes_after_either_live_repository_readback_fails(self):
+        extra = {"id": 999, "full_name": "phpnomad/not-authorized"}
+        for role in ("relay", "public"):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+                request = self.exact_request(directory)
+                relay_repositories = [
+                    {
+                        "id": controller.RELAY_REPOSITORY_ID,
+                        "full_name": controller.RELAY_REPOSITORY,
+                    }
+                ]
+                public_repositories = [
+                    {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}
+                ]
+                if role == "relay":
+                    relay_repositories.append(extra)
+                else:
+                    public_repositories.append(extra)
+                self.assert_cleanup_failure(
+                    request,
+                    directory,
+                    "live repository readback",
+                    expected_revocations=2,
+                    relay_repositories=relay_repositories,
+                    public_repositories=public_repositories,
+                )
 
     def test_live_scope_failure_revokes_both_validated_credentials(self):
-        relay_evidence = self.evidence(
-            controller.RELAY_REPOSITORY,
-            controller.RELAY_REPOSITORY_ID,
-            controller.RELAY_CREDENTIAL_PERMISSIONS,
-        )
-        public_evidence = self.evidence(
-            controller.REPOSITORY,
-            controller.REPOSITORY_ID,
-            controller.PUBLIC_CREDENTIAL_PERMISSIONS,
-        )
         with tempfile.TemporaryDirectory() as directory:
-            relay_token, relay_json = self.files(
-                directory, "relay", "relay-secret", relay_evidence
+            request = self.exact_request(directory)
+            self.assert_cleanup_failure(
+                request,
+                directory,
+                "live repository readback",
+                expected_revocations=2,
+                public_repositories=[
+                    {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY},
+                    {
+                        "id": controller.RELAY_REPOSITORY_ID,
+                        "full_name": controller.RELAY_REPOSITORY,
+                    },
+                ],
             )
-            public_token, public_json = self.files(
-                directory, "public", "public-secret", public_evidence
-            )
-            request = {
-                "relay_token_file": relay_token,
-                "relay_evidence_file": relay_json,
-                "public_token_file": public_token,
-                "public_evidence_file": public_json,
-            }
+
+    def test_prepare_builds_distinct_clients_and_preserves_safe_readbacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = self.exact_request(directory)
+            observed = {}
+
+            def operation(state):
+                observed["relay_type"] = type(state["relay_github"])
+                observed["public_type"] = type(state["public_github"])
+                observed["tokens_distinct"] = (
+                    state["relay_github"].token != state["public_github"].token
+                )
+
             with mock.patch.object(
                 controller.RelayGitHub,
                 "installation_repositories",
@@ -1231,31 +1393,25 @@ class CredentialEvidenceTest(unittest.TestCase):
                 controller.PublicGitHub,
                 "installation_repositories",
                 return_value=[
-                    {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY},
-                    {
-                        "id": controller.RELAY_REPOSITORY_ID,
-                        "full_name": controller.RELAY_REPOSITORY,
-                    },
+                    {"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}
                 ],
             ), mock.patch.object(
-                controller.RelayGitHub,
+                controller.GitHubTransport,
                 "revoke_and_verify",
                 return_value={"delete_status": 204, "verification_status": 401},
-            ) as relay_revoke, mock.patch.object(
-                controller.PublicGitHub,
-                "revoke_and_verify",
-                return_value={"delete_status": 204, "verification_status": 401},
-            ) as public_revoke, self.assertRaisesRegex(
-                controller.ControllerError, "live repository readback"
             ):
-                controller.prepare_relay_credentials(
-                    request, pathlib.Path(directory), now=self.NOW
+                controller.run_relay_with_cleanup(
+                    request, pathlib.Path(directory), operation, now=self.NOW
                 )
+            audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(
+                encoding="utf-8"
+            )
 
-            self.assertFalse(relay_token.exists())
-            self.assertFalse(public_token.exists())
-            relay_revoke.assert_called_once_with()
-            public_revoke.assert_called_once_with()
+        self.assertIs(observed["relay_type"], controller.RelayGitHub)
+        self.assertIs(observed["public_type"], controller.PublicGitHub)
+        self.assertTrue(observed["tokens_distinct"])
+        self.assertNotIn("relay-secret", audit)
+        self.assertNotIn("public-secret", audit)
 
     def test_clients_expose_no_cross_repository_privileged_method(self):
         relay = controller.RelayGitHub("relay-secret")
@@ -1266,39 +1422,26 @@ class CredentialEvidenceTest(unittest.TestCase):
 
     def test_revocation_verifies_both_tokens_and_removes_both_files(self):
         with tempfile.TemporaryDirectory() as directory:
-            relay_path = pathlib.Path(directory) / "relay.token"
-            public_path = pathlib.Path(directory) / "public.token"
-            relay_path.write_text("relay-secret", encoding="utf-8")
-            public_path.write_text("public-secret", encoding="utf-8")
-            relay_path.chmod(0o600)
-            public_path.chmod(0o600)
-            relay_client = mock.Mock(spec=controller.RelayGitHub)
-            public_client = mock.Mock(spec=controller.PublicGitHub)
-            relay_client.revoke_and_verify.return_value = {"delete_status": 204, "verification_status": 401}
-            public_client.revoke_and_verify.return_value = {"delete_status": 204, "verification_status": 401}
-            state = {
-                "relay": {
-                    "token": "relay-secret", "token_path": relay_path,
-                    "repository": controller.RELAY_REPOSITORY,
-                    "permissions": controller.RELAY_CREDENTIAL_PERMISSIONS, "expires_at": "expiry",
-                },
-                "public": {
-                    "token": "public-secret", "token_path": public_path,
-                    "repository": controller.REPOSITORY,
-                    "permissions": controller.PUBLIC_CREDENTIAL_PERMISSIONS, "expires_at": "expiry",
-                },
-                "relay_github": relay_client,
-                "public_github": public_client,
-            }
+            request = self.exact_request(directory)
+            cleanup = controller.RelayCredentialCleanup(pathlib.Path(directory))
+            relay_handle = cleanup.register_token("relay", request["relay_token_file"])
+            public_handle = cleanup.register_token("public", request["public_token_file"])
+            with mock.patch.object(
+                controller.GitHubTransport,
+                "revoke_and_verify",
+                return_value={"delete_status": 204, "verification_status": 401},
+            ) as revoke:
+                cleanup.cleanup()
+            audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(
+                encoding="utf-8"
+            )
 
-            controller.revoke_relay_credentials(state, pathlib.Path(directory))
-            audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(encoding="utf-8")
-
-        self.assertFalse(relay_path.exists())
-        self.assertFalse(public_path.exists())
-        self.assertEqual(audit.count('"phase": "revoked"'), 2)
-        relay_client.revoke_and_verify.assert_called_once_with()
-        public_client.revoke_and_verify.assert_called_once_with()
+            self.assertFalse(request["relay_token_file"].exists())
+            self.assertFalse(request["public_token_file"].exists())
+            self.assertEqual(relay_handle["token"], "")
+            self.assertEqual(public_handle["token"], "")
+            self.assertEqual(revoke.call_count, 2)
+            self.assertEqual(audit.count('"phase": "revoked"'), 2)
 
     def test_transport_requires_204_revocation_and_401_invalidity_readback(self):
         deleted = mock.MagicMock()

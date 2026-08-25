@@ -99,9 +99,19 @@ MUTATIONS = [
     ),
     (
         "credential reuse guard removed",
-        '    if relay_credential["token"] == public_credential["token"]:',
+        '    if relay_handle["token"] == public_handle["token"]:',
         "    if False:",
         "CredentialEvidenceTest.test_prepare_rejects_token_value_reuse_across_distinct_files",
+    ),
+    (
+        "outer credential cleanup boundary removed",
+        "    with RelayCredentialCleanup(log_root) as cleanup:\n"
+        "        state = prepare_relay_credentials(request, log_root, cleanup, now=now)\n"
+        "        return operation(state)",
+        "    cleanup = RelayCredentialCleanup(log_root)\n"
+        "    state = prepare_relay_credentials(request, log_root, cleanup, now=now)\n"
+        "    return operation(state)",
+        "CredentialEvidenceTest.test_outer_boundary_revokes_after_invalid_second_expiry",
     ),
     (
         "public client receives relay administration credential",

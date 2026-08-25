@@ -53,10 +53,17 @@ either evidence file. Before any run read or JIT request, each client reads
 back its installation repository set and requires its one exact repository.
 The relay client has no public status method; the public client has no JIT or
 runner-administration method. Neither token is copied into a guest or job.
-Final cleanup revokes both tokens independently, requires HTTP 204, requires a
-subsequent repository probe to return HTTP 401, removes both token files, and
-records the exact repository, permissions, expiry, file modes, and revocation
-readbacks without preserving either secret.
+
+Each token enters the cleanup scope as soon as its safe file read succeeds.
+Evidence loading and validation, duplicate checks, client construction, live
+readbacks, proof work, and status writes all remain inside that scope. An early
+rejection therefore cleans up the tokens already read. Cleanup revokes each
+distinct token value once, requires HTTP 204 followed by an HTTP 401 repository
+probe, clears every in-memory copy, and removes every distinct token path that
+passed the safe-file check. Duplicate paths or values do not cause a second
+revocation. The controller preserves the original rejection and adds any
+cleanup failure to its error. Its secret-free record carries the available
+repository, permissions, expiry, file-mode, and revocation readbacks.
 
 ## Private relay proof
 

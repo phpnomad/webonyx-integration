@@ -172,6 +172,117 @@ class GitHubTransport:
         raise ControllerError("Credential remained valid after its revocation request")
 
 
+class RelayCredentialCleanup:
+    """Own every token from its first safe read through final revocation."""
+
+    def __init__(self, log_root: pathlib.Path) -> None:
+        self.log_root = log_root
+        self.handles: list[dict] = []
+        self.cleaned = False
+
+    def __enter__(self) -> "RelayCredentialCleanup":
+        return self
+
+    def __exit__(self, _error_type, primary_error, _traceback) -> bool:
+        try:
+            self.cleanup()
+        except BaseException as cleanup_error:
+            if primary_error is not None:
+                raise ControllerError(
+                    f"{primary_error}; credential cleanup also failed: {cleanup_error}"
+                ) from cleanup_error
+            raise
+        return False
+
+    def register_token(self, role: str, path: pathlib.Path) -> dict:
+        token_text, file_readback = secure_file_readback(path, f"{role} token file")
+        token = token_text.strip()
+        handle = {
+            "role": role,
+            "token": token,
+            "token_path": path,
+            "token_file": file_readback,
+            "revoker": None,
+            "memory_targets": [],
+        }
+        self.handles.append(handle)
+        handle["revoker"] = GitHubTransport(token)
+        handle["memory_targets"].append(handle["revoker"])
+        return handle
+
+    @staticmethod
+    def attach_memory_target(handle: dict, target: object) -> None:
+        handle["memory_targets"].append(target)
+
+    def cleanup(self) -> None:
+        if self.cleaned:
+            return
+        self.cleaned = True
+        errors: list[str] = []
+        revocations: dict[str, dict] = {}
+        for handle in self.handles:
+            token = handle["token"]
+            group = revocations.setdefault(
+                token,
+                {
+                    "handles": [],
+                    "revoker": handle["revoker"] or GitHubTransport(token),
+                    "readback": None,
+                    "error": None,
+                },
+            )
+            group["handles"].append(handle)
+
+        for group in revocations.values():
+            roles = sorted({handle["role"] for handle in group["handles"]})
+            try:
+                group["readback"] = group["revoker"].revoke_and_verify()
+            except BaseException as error:
+                group["error"] = str(error)
+                errors.append(f"revocation for roles {roles}: {error}")
+
+        for handle in self.handles:
+            handle["token"] = ""
+            for target in handle["memory_targets"]:
+                if isinstance(target, dict):
+                    target["token"] = ""
+                else:
+                    target.token = ""
+
+        token_paths: dict[str, pathlib.Path] = {}
+        for handle in self.handles:
+            token_paths.setdefault(os.path.abspath(handle["token_path"]), handle["token_path"])
+        for path in token_paths.values():
+            try:
+                path.unlink(missing_ok=True)
+                if path.exists():
+                    raise ControllerError(f"Token file {path} survived cleanup")
+            except BaseException as error:
+                errors.append(f"token file {path}: {error}")
+
+        for group in revocations.values():
+            handles = group["handles"]
+            paths = sorted({os.path.abspath(handle["token_path"]) for handle in handles})
+            try:
+                append_summary(
+                    self.log_root / "credentials.jsonl",
+                    {
+                        "phase": "revoked" if group["error"] is None else "revocation_failed",
+                        "roles": sorted({handle["role"] for handle in handles}),
+                        "revocation": group["readback"],
+                        "revocation_error": group["error"],
+                        "token_files": [
+                            {"path": path, "absent": not pathlib.Path(path).exists()}
+                            for path in paths
+                        ],
+                    },
+                )
+            except BaseException as error:
+                errors.append(f"credential cleanup evidence: {error}")
+        if errors:
+            raise ControllerError(f"Credential revocation or cleanup failed: {errors}")
+
+
 class GitHub(GitHubTransport):
 
     def run(self, run_id: int) -> dict:
@@ -1322,6 +1433,8 @@ def secure_file_readback(path: pathlib.Path, label: str) -> tuple[str, dict]:
         "mode": "0600",
         "owner_uid": metadata.st_uid,
         "regular_file": True,
+        "device": metadata.st_dev,
+        "inode": metadata.st_ino,
     }
 
 
@@ -1351,18 +1464,15 @@ def parse_credential_expiry(value: str) -> datetime:
 
 def load_credential(
     role: str,
-    token_path: pathlib.Path,
-    evidence_path: pathlib.Path,
+    token_handle: dict,
+    evidence_text: str,
+    evidence_file: dict,
     repository: str,
     repository_id: int,
     permissions: dict,
     *,
     now: datetime | None = None,
 ) -> dict:
-    token_text, token_file = secure_file_readback(token_path, f"{role} token file")
-    evidence_text, evidence_file = secure_file_readback(
-        evidence_path, f"{role} credential evidence file"
-    )
     try:
         evidence = json.loads(evidence_text)
     except json.JSONDecodeError as error:
@@ -1393,14 +1503,13 @@ def load_credential(
         )
     return {
         "role": role,
-        "token": token_text.strip(),
-        "token_path": token_path,
-        "evidence_path": evidence_path,
+        "token": token_handle["token"],
+        "token_path": token_handle["token_path"],
         "repository": repository,
         "repository_id": repository_id,
         "permissions": permissions,
         "expires_at": expires_at,
-        "token_file": token_file,
+        "token_file": token_handle["token_file"],
         "evidence_file": evidence_file,
         "revocation": CREDENTIAL_REVOCATION,
     }
@@ -1421,104 +1530,193 @@ def validate_credential_repository_readback(
 
 
 def prepare_relay_credentials(
-    request: dict, log_root: pathlib.Path, *, now: datetime | None = None
+    request: dict,
+    log_root: pathlib.Path,
+    cleanup: RelayCredentialCleanup,
+    *,
+    now: datetime | None = None,
 ) -> dict:
+    relay_handle = cleanup.register_token("relay", request["relay_token_file"])
+    public_handle = cleanup.register_token("public", request["public_token_file"])
+    relay_evidence_text, relay_evidence_file = secure_file_readback(
+        request["relay_evidence_file"], "relay credential evidence file"
+    )
+    public_evidence_text, public_evidence_file = secure_file_readback(
+        request["public_evidence_file"], "public credential evidence file"
+    )
+    if (relay_handle["token_file"]["device"], relay_handle["token_file"]["inode"]) == (
+        public_handle["token_file"]["device"],
+        public_handle["token_file"]["inode"],
+    ):
+        raise ControllerError("Relay and public credentials reuse one token file")
+    if (relay_evidence_file["device"], relay_evidence_file["inode"]) == (
+        public_evidence_file["device"],
+        public_evidence_file["inode"],
+    ):
+        raise ControllerError("Relay and public credentials reuse one evidence file")
+    if relay_handle["token"] == public_handle["token"]:
+        raise ControllerError("Relay and public credentials reuse one token value")
     relay_credential = load_credential(
         "relay",
-        request["relay_token_file"],
-        request["relay_evidence_file"],
+        relay_handle,
+        relay_evidence_text,
+        relay_evidence_file,
         RELAY_REPOSITORY,
         RELAY_REPOSITORY_ID,
         RELAY_CREDENTIAL_PERMISSIONS,
         now=now,
     )
+    cleanup.attach_memory_target(relay_handle, relay_credential)
     public_credential = load_credential(
         "public",
-        request["public_token_file"],
-        request["public_evidence_file"],
+        public_handle,
+        public_evidence_text,
+        public_evidence_file,
         REPOSITORY,
         REPOSITORY_ID,
         PUBLIC_CREDENTIAL_PERMISSIONS,
         now=now,
     )
-    if os.path.samefile(relay_credential["token_path"], public_credential["token_path"]):
-        raise ControllerError("Relay and public credentials reuse one token file")
-    if os.path.samefile(relay_credential["evidence_path"], public_credential["evidence_path"]):
-        raise ControllerError("Relay and public credentials reuse one evidence file")
-    if relay_credential["token"] == public_credential["token"]:
-        raise ControllerError("Relay and public credentials reuse one token value")
+    cleanup.attach_memory_target(public_handle, public_credential)
     relay_github = RelayGitHub(relay_credential["token"])
     public_github = PublicGitHub(public_credential["token"])
+    cleanup.attach_memory_target(relay_handle, relay_github)
+    cleanup.attach_memory_target(public_handle, public_github)
     state = {
         "relay": relay_credential,
         "public": public_credential,
         "relay_github": relay_github,
         "public_github": public_github,
     }
-    try:
-        for credential, github in (
-            (relay_credential, relay_github),
-            (public_credential, public_github),
-        ):
-            live_repositories = validate_credential_repository_readback(
-                credential["role"],
-                github.installation_repositories(),
-                credential["repository"],
-                credential["repository_id"],
-            )
-            append_summary(
-                log_root / "credentials.jsonl",
-                {
-                    "phase": "preflight",
-                    "role": credential["role"],
-                    "credential_type": CREDENTIAL_TYPE,
-                    "repository_readback": live_repositories,
-                    "permissions": credential["permissions"],
-                    "expires_at": credential["expires_at"],
-                    "token_file": credential["token_file"],
-                    "evidence_file": credential["evidence_file"],
-                    "revocation": credential["revocation"],
-                },
-            )
-    except BaseException as error:
-        try:
-            revoke_relay_credentials(state, log_root)
-        except BaseException as cleanup_error:
-            raise ControllerError(
-                f"Credential preflight failed ({error}); revocation also failed ({cleanup_error})"
-            ) from cleanup_error
-        raise
+    for credential, github in (
+        (relay_credential, relay_github),
+        (public_credential, public_github),
+    ):
+        live_repositories = validate_credential_repository_readback(
+            credential["role"],
+            github.installation_repositories(),
+            credential["repository"],
+            credential["repository_id"],
+        )
+        append_summary(
+            log_root / "credentials.jsonl",
+            {
+                "phase": "preflight",
+                "role": credential["role"],
+                "credential_type": CREDENTIAL_TYPE,
+                "repository_readback": live_repositories,
+                "permissions": credential["permissions"],
+                "expires_at": credential["expires_at"],
+                "token_file": credential["token_file"],
+                "evidence_file": credential["evidence_file"],
+                "revocation": credential["revocation"],
+            },
+        )
     return state
 
 
-def revoke_relay_credentials(state: dict, log_root: pathlib.Path) -> None:
-    errors: list[str] = []
-    for role in ("public", "relay"):
-        credential = state[role]
-        github = state[f"{role}_github"]
-        try:
-            readback = github.revoke_and_verify()
-            credential["token"] = ""
-            github.token = ""
-            credential["token_path"].unlink()
-            if credential["token_path"].exists():
-                raise ControllerError(f"{role} token file survived cleanup")
-            append_summary(
-                log_root / "credentials.jsonl",
-                {
-                    "phase": "revoked",
-                    "role": role,
-                    "repository": credential["repository"],
-                    "permissions": credential["permissions"],
-                    "expires_at": credential["expires_at"],
-                    "revocation": readback,
-                    "token_file_absent": True,
-                },
+def run_relay_with_cleanup(
+    request: dict,
+    log_root: pathlib.Path,
+    operation,
+    *,
+    now: datetime | None = None,
+):
+    with RelayCredentialCleanup(log_root) as cleanup:
+        state = prepare_relay_credentials(request, log_root, cleanup, now=now)
+        return operation(state)
+
+
+def execute_controller(
+    args: argparse.Namespace,
+    denial: dict | None,
+    relay: dict | None,
+    github: GitHub | RelayGitHub,
+    public_github: PublicGitHub | None,
+) -> int:
+    validate_sha(args.trusted_workflow_sha, "Trusted workflow SHA")
+    if relay is None:
+        validate_runner_group(
+            github.runner_group(), github.selected_repositories(), args.trusted_workflow_sha
+        )
+    else:
+        validate_relay_repository(github.repository())
+        validate_relay_workflow(github.workflow())
+    reconcile(github, args.log_root)
+    run = github.run(args.run_id)
+    if relay is None:
+        validate_run(run, args.trusted_workflow_sha)
+        run_attempt = run.get("run_attempt")
+        if not isinstance(run_attempt, int):
+            raise ControllerError("Trusted run has no numeric run attempt")
+    else:
+        run_attempt = validate_relay_run(
+            run, args.trusted_workflow_sha, relay["source_sha"], relay["graphql_sha"]
+        )
+    deadline = time.monotonic() + 180
+    jobs: list[dict] = []
+    while time.monotonic() < deadline:
+        jobs = github.jobs(args.run_id)
+        if len(jobs) == len(EXPECTED_JOBS):
+            break
+        time.sleep(2)
+    validate_jobs(jobs, args.run_id, run_attempt)
+    summary_path = args.log_root / "runners.jsonl"
+    if denial is not None:
+        record = run_guest(
+            github,
+            run,
+            args.run_id,
+            len(EXPECTED_JOBS) + 1,
+            None,
+            args.trusted_workflow_sha,
+            args.log_root,
+            args.runner_timeout,
+            denial,
+        )
+        append_summary(summary_path, record)
+        print(json.dumps(record, sort_keys=True), flush=True)
+        return 0
+    for sequence, job in enumerate(sorted(jobs, key=lambda item: item["name"]), start=1):
+        current_job = github.job(job["id"])
+        record = run_guest(
+            github,
+            run,
+            args.run_id,
+            sequence,
+            current_job,
+            args.trusted_workflow_sha,
+            args.log_root,
+            args.runner_timeout,
+            relay=relay,
+            public_github=public_github,
+        )
+        append_summary(summary_path, record)
+        if relay is not None:
+            publish_relay_status(
+                public_github,
+                relay,
+                current_job,
+                record,
+                args.log_root / "statuses.jsonl",
             )
-        except Exception as error:
-            errors.append(f"{role}: {error}")
-    if errors:
-        raise ControllerError(f"Credential revocation or cleanup failed: {errors}")
+        print(json.dumps(record, sort_keys=True), flush=True)
+    final_jobs = github.jobs(args.run_id)
+    validate_jobs(final_jobs, args.run_id, run_attempt)
+    incomplete = [job for job in final_jobs if job.get("conclusion") != "success"]
+    if incomplete:
+        raise ControllerError(f"Trusted jobs did not all pass: {[job['name'] for job in incomplete]}")
+    if relay is not None:
+        validate_relay_control(
+            github,
+            public_github,
+            github.run(args.run_id),
+            args.trusted_workflow_sha,
+            relay["source_sha"],
+            relay["graphql_sha"],
+            relay["hostile"],
+        )
+    return 0
 
 
 def main() -> int:
@@ -1529,103 +1727,25 @@ def main() -> int:
     if denial is not None and relay is not None:
         raise ControllerError("Public denial mode and private relay mode cannot be combined")
     lock = acquire_lock()
-    credential_state: dict | None = None
     try:
-        validate_sha(args.trusted_workflow_sha, "Trusted workflow SHA")
         if relay is None:
-            github = GitHub(read_token(args.token_file))
-            public_github = None
-            validate_runner_group(
-                github.runner_group(), github.selected_repositories(), args.trusted_workflow_sha
+            return execute_controller(
+                args, denial, relay, GitHub(read_token(args.token_file)), None
             )
-        else:
-            credential_state = prepare_relay_credentials(credential_files, args.log_root)
-            github = credential_state["relay_github"]
-            public_github = credential_state["public_github"]
-            validate_relay_repository(github.repository())
-            validate_relay_workflow(github.workflow())
-        reconcile(github, args.log_root)
-        run = github.run(args.run_id)
-        if relay is None:
-            validate_run(run, args.trusted_workflow_sha)
-            run_attempt = run.get("run_attempt")
-            if not isinstance(run_attempt, int):
-                raise ControllerError("Trusted run has no numeric run attempt")
-        else:
-            run_attempt = validate_relay_run(
-                run, args.trusted_workflow_sha, relay["source_sha"], relay["graphql_sha"]
-            )
-        deadline = time.monotonic() + 180
-        jobs: list[dict] = []
-        while time.monotonic() < deadline:
-            jobs = github.jobs(args.run_id)
-            if len(jobs) == len(EXPECTED_JOBS):
-                break
-            time.sleep(2)
-        validate_jobs(jobs, args.run_id, run_attempt)
-        summary_path = args.log_root / "runners.jsonl"
-        if denial is not None:
-            record = run_guest(
-                github,
-                run,
-                args.run_id,
-                len(EXPECTED_JOBS) + 1,
-                None,
-                args.trusted_workflow_sha,
-                args.log_root,
-                args.runner_timeout,
+        return run_relay_with_cleanup(
+            credential_files,
+            args.log_root,
+            lambda state: execute_controller(
+                args,
                 denial,
-            )
-            append_summary(summary_path, record)
-            print(json.dumps(record, sort_keys=True), flush=True)
-            return 0
-        for sequence, job in enumerate(sorted(jobs, key=lambda item: item["name"]), start=1):
-            current_job = github.job(job["id"])
-            record = run_guest(
-                github,
-                run,
-                args.run_id,
-                sequence,
-                current_job,
-                args.trusted_workflow_sha,
-                args.log_root,
-                args.runner_timeout,
-                relay=relay,
-                public_github=public_github,
-            )
-            append_summary(summary_path, record)
-            if relay is not None:
-                publish_relay_status(
-                    public_github,
-                    relay,
-                    current_job,
-                    record,
-                    args.log_root / "statuses.jsonl",
-                )
-            print(json.dumps(record, sort_keys=True), flush=True)
-        final_jobs = github.jobs(args.run_id)
-        validate_jobs(final_jobs, args.run_id, run_attempt)
-        incomplete = [job for job in final_jobs if job.get("conclusion") != "success"]
-        if incomplete:
-            raise ControllerError(f"Trusted jobs did not all pass: {[job['name'] for job in incomplete]}")
-        if relay is not None:
-            validate_relay_control(
-                github,
-                public_github,
-                github.run(args.run_id),
-                args.trusted_workflow_sha,
-                relay["source_sha"],
-                relay["graphql_sha"],
-                relay["hostile"],
-            )
-        return 0
+                relay,
+                state["relay_github"],
+                state["public_github"],
+            ),
+        )
     finally:
-        try:
-            if credential_state is not None:
-                revoke_relay_credentials(credential_state, args.log_root)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
 
 
 if __name__ == "__main__":
