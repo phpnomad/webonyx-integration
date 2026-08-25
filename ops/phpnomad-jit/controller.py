@@ -101,8 +101,26 @@ class GitHub:
         self.request("DELETE", f"orgs/{ORGANIZATION}/actions/runners/{runner_id}")
 
 
-def run_command(arguments: list[str], *, input_text: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(arguments, input=input_text, text=True, capture_output=True, check=True, timeout=timeout)
+def run_command(
+    arguments: list[str], *, input_text: str | None = None, timeout: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    if input_text is None:
+        return subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=timeout,
+        )
+    return subprocess.run(
+        arguments,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+    )
 
 
 def validate_run(run: dict, trusted_workflow_sha: str) -> None:

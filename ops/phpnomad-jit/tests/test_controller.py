@@ -23,6 +23,56 @@ def exact_group():
     }
 
 
+class RunCommandTest(unittest.TestCase):
+    def test_closes_standard_input_when_no_text_is_intended(self):
+        arguments = [
+            "lxc",
+            "init",
+            "phpnomad-jit-base",
+            "phpnomad-jit-1-1",
+            "--vm",
+            "--profile",
+            "phpnomad-jit",
+        ]
+        completed = subprocess.CompletedProcess(arguments, 0, "", "")
+        with mock.patch.object(controller.subprocess, "run", return_value=completed) as run:
+            result = controller.run_command(arguments, timeout=300)
+
+        self.assertIs(result, completed)
+        run.assert_called_once_with(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=300,
+        )
+
+    def test_supplies_only_explicit_text_when_input_is_intended(self):
+        arguments = [
+            "lxc",
+            "exec",
+            "phpnomad-jit-1-1",
+            "--",
+            "sh",
+            "-c",
+            "umask 077; tee /run/phpnomad-jitconfig >/dev/null",
+        ]
+        completed = subprocess.CompletedProcess(arguments, 0, "", "")
+        with mock.patch.object(controller.subprocess, "run", return_value=completed) as run:
+            result = controller.run_command(arguments, input_text="one-use-jit-config", timeout=30)
+
+        self.assertIs(result, completed)
+        run.assert_called_once_with(
+            arguments,
+            input="one-use-jit-config",
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+
+
 class ValidateRunTest(unittest.TestCase):
     def test_accepts_exact_manual_run(self):
         controller.validate_run(
