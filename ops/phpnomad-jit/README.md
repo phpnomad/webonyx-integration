@@ -19,9 +19,13 @@ allow Actions reads for `phpnomad/webonyx-integration` and organization
 self-hosted runner writes. Keep the token on the host and remove it after a
 proof run unless a dedicated GitHub App owns the steady service.
 
-Manually dispatch `.github/workflows/phpunit.yml` only after the Default
-PHPNomad runner group limits access to this repository and the exact trusted
-workflow commit. Pass the exact GitHub run ID and the same trusted commit:
+The trusted proof uses workflow ID `241185941`, actor and triggering actor
+`alexstandiford`, and tag `phpnomad-jit-proof-2339-identity-v1`. Create that
+tag at the reviewed repair commit. Keep it local until the exact diff and
+local evidence pass review. After approval, push that tag and manually dispatch
+`.github/workflows/phpunit.yml` from it. The Default PHPNomad runner group must
+limit access to this repository and the exact repair commit before dispatch.
+Pass the exact GitHub run ID and the same repair commit:
 
 ```bash
 python3 controller.py \
@@ -32,7 +36,9 @@ python3 controller.py \
 ```
 
 The controller reads the live runner-group policy before every JIT credential.
-It refuses a different workflow path, non-manual event, commit, or job set.
+It refuses a different workflow path, workflow ID, tag, event, commit, actor,
+triggering actor, or job set. It observes each queued assignment for ten
+minutes before cleanup reports that GitHub did not bind the runner.
 Run-specific and job-specific labels bind each JIT runner to one validated job,
 then the controller verifies the job's runner ID, runner name, and group. A
 fixed host lock shared with the provisioner rejects concurrent host changes or

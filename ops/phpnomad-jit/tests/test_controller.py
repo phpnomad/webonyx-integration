@@ -14,6 +14,18 @@ SPEC.loader.exec_module(controller)
 SHA = "a" * 40
 
 
+def exact_run():
+    return {
+        "path": controller.WORKFLOW_PATH,
+        "workflow_id": controller.WORKFLOW_ID,
+        "head_sha": SHA,
+        "head_branch": controller.TRUSTED_PROOF_REF.removeprefix("refs/tags/"),
+        "event": "workflow_dispatch",
+        "actor": {"login": controller.EXPECTED_ACTOR},
+        "triggering_actor": {"login": controller.EXPECTED_ACTOR},
+    }
+
+
 def exact_group():
     return {
         "visibility": "selected",
@@ -75,25 +87,110 @@ class RunCommandTest(unittest.TestCase):
 
 class ValidateRunTest(unittest.TestCase):
     def test_accepts_exact_manual_run(self):
-        controller.validate_run(
-            {"path": controller.WORKFLOW_PATH, "head_sha": SHA, "event": "workflow_dispatch"}, SHA
-        )
+        controller.validate_run(exact_run(), SHA)
 
     def test_rejects_push_even_at_the_exact_path_and_commit(self):
+        run = exact_run()
+        run["event"] = "push"
         with self.assertRaisesRegex(controller.ControllerError, "not trusted"):
-            controller.validate_run({"path": controller.WORKFLOW_PATH, "head_sha": SHA, "event": "push"}, SHA)
+            controller.validate_run(run, SHA)
 
     def test_rejects_another_workflow(self):
+        run = exact_run()
+        run["path"] = ".github/workflows/phpstan.yml"
         with self.assertRaises(controller.ControllerError):
-            controller.validate_run(
-                {"path": ".github/workflows/phpstan.yml", "head_sha": SHA, "event": "workflow_dispatch"}, SHA
-            )
+            controller.validate_run(run, SHA)
 
     def test_rejects_another_commit(self):
+        run = exact_run()
+        run["head_sha"] = "b" * 40
         with self.assertRaises(controller.ControllerError):
-            controller.validate_run(
-                {"path": controller.WORKFLOW_PATH, "head_sha": "b" * 40, "event": "workflow_dispatch"}, SHA
-            )
+            controller.validate_run(run, SHA)
+
+    def test_rejects_another_workflow_id(self):
+        run = exact_run()
+        run["workflow_id"] = controller.WORKFLOW_ID + 1
+        with self.assertRaisesRegex(controller.ControllerError, "workflow ID"):
+            controller.validate_run(run, SHA)
+
+    def test_rejects_another_proof_ref(self):
+        run = exact_run()
+        run["head_branch"] = "bounty/2339-public-runner-isolation"
+        with self.assertRaisesRegex(controller.ControllerError, "expected tag"):
+            controller.validate_run(run, SHA)
+
+    def test_rejects_another_actor(self):
+        run = exact_run()
+        run["actor"] = {"login": "public-contributor"}
+        with self.assertRaisesRegex(controller.ControllerError, "expected operator"):
+            controller.validate_run(run, SHA)
+
+    def test_rejects_another_triggering_actor(self):
+        run = exact_run()
+        run["triggering_actor"] = {"login": "public-contributor"}
+        with self.assertRaisesRegex(controller.ControllerError, "triggering actor"):
+            controller.validate_run(run, SHA)
+
+
+class GuardedJitConfigurationTest(unittest.TestCase):
+    def github(self):
+        github = mock.Mock(spec=controller.GitHub)
+        github.runner_group.return_value = exact_group()
+        github.selected_repositories.return_value = [{"id": controller.REPOSITORY_ID}]
+        github.jit_config.return_value = "one-use-config"
+        return github
+
+    def assert_rejected_before_jit(self, field, value):
+        run = exact_run()
+        run[field] = value
+        github = self.github()
+
+        with self.assertRaises(controller.ControllerError):
+            controller.guarded_jit_config(github, run, SHA, "phpnomad-jit-1-1", ["self-hosted"])
+
+        github.jit_config.assert_not_called()
+
+    def test_exact_identity_can_request_one_jit_configuration(self):
+        github = self.github()
+
+        result = controller.guarded_jit_config(
+            github, exact_run(), SHA, "phpnomad-jit-1-1", ["self-hosted"]
+        )
+
+        self.assertEqual(result, "one-use-config")
+        github.jit_config.assert_called_once_with("phpnomad-jit-1-1", ["self-hosted"])
+
+    def test_wrong_workflow_id_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("workflow_id", controller.WORKFLOW_ID + 1)
+
+    def test_wrong_head_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("head_sha", "b" * 40)
+
+    def test_wrong_ref_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("head_branch", "bounty/2339-public-runner-isolation")
+
+    def test_wrong_event_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("event", "push")
+
+    def test_wrong_actor_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("actor", {"login": "public-contributor"})
+
+    def test_wrong_triggering_actor_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("triggering_actor", {"login": "public-contributor"})
+
+
+class AssignmentObservationTest(unittest.TestCase):
+    def test_observes_an_unassigned_job_for_ten_minutes(self):
+        github = mock.Mock(spec=controller.GitHub)
+        github.job.return_value = {"id": 9, "status": "queued", "runner_id": 0}
+
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 609, 610]), mock.patch.object(
+            controller.time, "sleep"
+        ):
+            with self.assertRaisesRegex(controller.ControllerError, "within 600 seconds"):
+                controller.wait_for_job_assignment(github, 9, 4, "phpnomad-jit-2-1")
+
+        github.job.assert_called_once_with(9)
 
 
 class ValidateRunnerGroupTest(unittest.TestCase):

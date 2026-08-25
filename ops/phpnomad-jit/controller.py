@@ -22,6 +22,10 @@ REPOSITORY_ID = 1172035794
 ORGANIZATION = "phpnomad"
 RUNNER_GROUP_ID = 1
 WORKFLOW_PATH = ".github/workflows/phpunit.yml"
+WORKFLOW_ID = 241185941
+TRUSTED_PROOF_REF = "refs/tags/phpnomad-jit-proof-2339-identity-v1"
+EXPECTED_ACTOR = "alexstandiford"
+ASSIGNMENT_OBSERVATION_SECONDS = 600
 LOCK_PATH = pathlib.Path("/var/lib/phpnomad-jit/controller.lock")
 EXPECTED_JOBS = {
     "phpunit / PHP 8.2 / current": "phpnomad-job-phpunit-8-2-current",
@@ -126,10 +130,18 @@ def run_command(
 def validate_run(run: dict, trusted_workflow_sha: str) -> None:
     if run.get("path") != WORKFLOW_PATH:
         raise ControllerError(f"Run path is {run.get('path')!r}, expected {WORKFLOW_PATH!r}")
+    if run.get("workflow_id") != WORKFLOW_ID:
+        raise ControllerError(f"Run workflow ID is {run.get('workflow_id')!r}, expected {WORKFLOW_ID}")
     if run.get("head_sha") != trusted_workflow_sha:
         raise ControllerError("Run head does not match the trusted workflow commit")
+    if run.get("head_branch") != TRUSTED_PROOF_REF.removeprefix("refs/tags/"):
+        raise ControllerError(f"Run ref is {run.get('head_branch')!r}, expected tag {TRUSTED_PROOF_REF!r}")
     if run.get("event") != "workflow_dispatch":
         raise ControllerError(f"Run event {run.get('event')!r} is not trusted")
+    if (run.get("actor") or {}).get("login") != EXPECTED_ACTOR:
+        raise ControllerError(f"Run actor is not the expected operator {EXPECTED_ACTOR!r}")
+    if (run.get("triggering_actor") or {}).get("login") != EXPECTED_ACTOR:
+        raise ControllerError(f"Run triggering actor is not the expected operator {EXPECTED_ACTOR!r}")
 
 
 def validate_runner_group(group: dict, repositories: list[dict], trusted_sha: str) -> None:
@@ -189,8 +201,8 @@ def validate_runner_labels(runner: dict, expected_labels: list[str]) -> None:
         raise ControllerError(f"Runner {runner.get('name')} labels differ from the exact job binding")
 
 
-def wait_for_job_assignment(github: GitHub, job_id: int, runner_id: int, runner_name: str, timeout: int) -> dict:
-    deadline = time.monotonic() + timeout
+def wait_for_job_assignment(github: GitHub, job_id: int, runner_id: int, runner_name: str) -> dict:
+    deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
     while time.monotonic() < deadline:
         job = github.job(job_id)
         if job.get("runner_id") == runner_id:
@@ -199,7 +211,21 @@ def wait_for_job_assignment(github: GitHub, job_id: int, runner_id: int, runner_
         if job.get("status") == "completed":
             raise ControllerError(f"Job {job_id} completed without the expected runner")
         time.sleep(2)
-    raise ControllerError(f"Job {job_id} did not claim runner {runner_id} within {timeout} seconds")
+    raise ControllerError(
+        f"Job {job_id} did not claim runner {runner_id} within {ASSIGNMENT_OBSERVATION_SECONDS} seconds"
+    )
+
+
+def guarded_jit_config(
+    github: GitHub,
+    run: dict,
+    trusted_sha: str,
+    runner_name: str,
+    labels: list[str],
+) -> str:
+    validate_run(run, trusted_sha)
+    validate_runner_group(github.runner_group(), github.selected_repositories(), trusted_sha)
+    return github.jit_config(runner_name, labels)
 
 
 def append_summary(path: pathlib.Path, record: dict) -> None:
@@ -329,6 +355,7 @@ def reconcile(github: GitHub, log_root: pathlib.Path) -> None:
 
 def run_guest(
     github: GitHub,
+    run: dict,
     run_id: int,
     sequence: int,
     job: dict,
@@ -347,8 +374,7 @@ def run_guest(
         guest_logs = log_root / f"{guest_name}-retry-{int(time.time())}"
     guest_logs.mkdir(parents=True, exist_ok=False)
     labels = RUNNER_LABELS + [f"phpnomad-run-{run_id}", EXPECTED_JOBS[job["name"]]]
-    validate_runner_group(github.runner_group(), github.selected_repositories(), trusted_sha)
-    encoded_config = github.jit_config(runner_name, labels)
+    encoded_config = guarded_jit_config(github, run, trusted_sha, runner_name, labels)
     runner_id = None
     started = time.time()
     diagnostics_pulled = False
@@ -379,7 +405,7 @@ def run_guest(
                 raise ControllerError(f"Runner {runner_name} did not register")
             runner_id = runner["id"]
             validate_runner_labels(runner, labels)
-            wait_for_job_assignment(github, job["id"], runner_id, runner_name, 120)
+            wait_for_job_assignment(github, job["id"], runner_id, runner_name)
             try:
                 exit_code = runner_process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -486,6 +512,7 @@ def main() -> int:
         for sequence, job in enumerate(sorted(jobs, key=lambda item: item["name"]), start=1):
             record = run_guest(
                 github,
+                run,
                 args.run_id,
                 sequence,
                 github.job(job["id"]),
