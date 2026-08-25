@@ -22,6 +22,10 @@ on:
           - phpnomad-job-phpunit-8-3-current
           - phpnomad-job-phpunit-8-3-lowest
           - phpnomad-job-unrelated-static-error-contract
+      target_run_attempt:
+        description: Numeric trusted run attempt to compete for
+        required: true
+        type: number
 
 permissions: {}
 
@@ -36,6 +40,7 @@ jobs:
       - homelab
       - phpnomad-jit
       - ${{ format('phpnomad-run-{0}', inputs.target_run_id) }}
+      - ${{ format('phpnomad-attempt-{0}', inputs.target_run_attempt) }}
       - ${{ inputs.target_job_label }}
     timeout-minutes: 10
     steps:

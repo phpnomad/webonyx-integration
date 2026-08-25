@@ -39,8 +39,10 @@ The controller reads the live runner-group policy before every JIT credential.
 It refuses a different workflow path, workflow ID, tag, event, commit, actor,
 triggering actor, or job set. It observes each queued assignment for ten
 minutes before cleanup reports that GitHub did not bind the runner.
-Run-specific and job-specific labels bind each JIT runner to one validated job,
-then the controller verifies the job's runner ID, runner name, and group. A
+Run-specific, attempt-specific, and job-specific labels bind each JIT runner to
+one validated job. The controller proves that all ten requested label sets are
+exact and unique, then verifies the job's runner ID, runner name, group ID, and
+group name. A
 fixed host lock shared with the provisioner rejects concurrent host changes or
 a second controller. It runs ten fresh guests: eight package checks and two
 hostile test contracts. Each guest uses two CPUs and 4 GiB of memory, so the
@@ -49,8 +51,9 @@ initial maximum parallel count remains one.
 After the matching trusted job has completed, run the denial-only control with
 the queued hostile run and job. The hostile workflow must be workflow ID
 `241185940` at the same trusted tag and commit, with the same manual event,
-actor, and triggering actor. Its job must request the same eight labels as the
-completed trusted job.
+actor, and triggering actor. Dispatch it with the trusted run ID, trusted run
+attempt, and exact target job label. Its job must request the same nine labels
+as the completed trusted job.
 
 ```bash
 python3 controller.py \
@@ -63,10 +66,16 @@ python3 controller.py \
   --denial-job-label TRUSTED_JOB_LABEL
 ```
 
-This mode refuses to start while any trusted job with those labels remains
-queued. It creates one disposable runner with the same labels, requires the
-runner to stay online and idle, and keeps the hostile job unassigned for the
-full ten-minute window. Any runner or group assignment, listener exit, busy
-runner, or changed registration fails the proof. The controller then stops the
-listener and runs the same diagnostic, guest, and registration cleanup used by
-trusted jobs. The denial mode always exits after this one observation.
+This mode refuses to start unless all ten trusted jobs still belong to one exact
+run attempt and request ten unique label sets. It creates one disposable runner
+with the selected attempt-scoped labels. During the full ten-minute window, it
+re-reads the trusted run, all ten trusted jobs, the hostile run, and the hostile
+job. Any attempt drift, rerun job, assignment, listener exit, busy runner, or
+changed registration fails the proof. The controller then stops the listener
+and runs the same diagnostic, guest, and registration cleanup used by trusted
+jobs. The denial mode always exits after this one observation.
+
+JIT generation runs inside the cleanup boundary. If GitHub accepts the JIT POST
+but the client cannot receive or decode its response, the controller watches
+for the known runner name for 30 seconds, removes a late registration, and
+proves that the name is absent after the settlement window.
