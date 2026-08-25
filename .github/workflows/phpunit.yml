@@ -1,15 +1,19 @@
 name: PHPUnit
 
-on: [push, pull_request, workflow_dispatch]
+on: [push, workflow_dispatch]
 
 jobs:
   phpunit:
-    name: PHP ${{ matrix.php }} / ${{ matrix.dependencies }} dependencies
+    name: PHP ${{ matrix.php.version }} / ${{ matrix.dependencies }} dependencies
     runs-on: [self-hosted, Linux, X64, uat, homelab]
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.2', '8.3']
+        php:
+          - version: '8.2'
+            image: php:8.2-cli
+          - version: '8.3'
+            image: php:8.3-cli-bookworm
         dependencies: [current, lowest]
     defaults:
       run:
@@ -26,31 +30,23 @@ jobs:
           repository: phpnomad/graphql
           path: graphql
 
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: ${{ matrix.php }}
-          coverage: none
-
       - name: Install current dependencies
         if: matrix.dependencies == 'current'
-        run: composer update --prefer-dist --no-interaction --no-progress
+        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress'
 
       - name: Install lowest secure dependencies
         if: matrix.dependencies == 'lowest'
-        run: composer update --prefer-dist --no-interaction --no-progress --prefer-lowest --prefer-stable --with-all-dependencies
+        run: docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --env CI_PHP_VERSION=${{ matrix.php.version }} --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 sh -ec 'composer config --global platform.php "$CI_PHP_VERSION"; composer update --prefer-dist --no-interaction --no-progress --prefer-lowest --prefer-stable --with-all-dependencies'
 
       - name: Print installed versions
         run: |
-          php --version
-          composer show --direct --no-ansi
-          vendor/bin/phpunit --version
-          vendor/bin/phpstan --version
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} sh -ec 'php --version; php /usr/local/bin/composer show --direct --no-ansi; vendor/bin/phpunit --version; vendor/bin/phpstan --version'
 
       - name: Validate the dependency resolution
         run: |
-          composer validate --strict
-          composer check-platform-reqs
-          composer audit --locked
+          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer validate --strict
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --volume /usr/local/bin/composer:/usr/local/bin/composer:ro --workdir /workspace/webonyx-integration ${{ matrix.php.image }} php /usr/local/bin/composer check-platform-reqs
+          docker run --rm --network host --user "$(id -u):$(id -g)" --env COMPOSER_HOME=/tmp/composer --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration composer:2 composer audit --locked
 
       - name: PHPUnit Tests
-        run: vendor/bin/phpunit --configuration=phpunit.xml --testdox
+        run: docker run --rm --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/webonyx-integration ${{ matrix.php.image }} vendor/bin/phpunit --configuration=phpunit.xml --testdox
