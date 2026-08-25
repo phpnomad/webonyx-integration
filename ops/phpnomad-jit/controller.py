@@ -325,6 +325,8 @@ def run_guest(
         raise ControllerError(f"Job {job.get('id')} is not an unclaimed queued job")
     guest_name = runner_name
     guest_logs = log_root / guest_name
+    if guest_logs.exists():
+        guest_logs = log_root / f"{guest_name}-retry-{int(time.time())}"
     guest_logs.mkdir(parents=True, exist_ok=False)
     labels = RUNNER_LABELS + [f"phpnomad-run-{run_id}", EXPECTED_JOBS[job["name"]]]
     validate_runner_group(github.runner_group(), github.selected_repositories(), trusted_sha)
@@ -336,7 +338,10 @@ def run_guest(
     cleanup_errors: list[str] = []
 
     try:
-        run_command(["lxc", "init", "phpnomad-jit-base", guest_name, "--vm", "--profile", "phpnomad-jit"], timeout=120)
+        run_command(
+            ["lxc", "init", "phpnomad-jit-base", guest_name, "--vm", "--profile", "phpnomad-jit"],
+            timeout=300,
+        )
         validate_guest_config(guest_name)
         run_command(["lxc", "start", guest_name], timeout=120)
         wait_for_guest_agent(guest_name)
