@@ -1,8 +1,9 @@
-# PHPNomad JIT runner controller
+# PHPNomad repository-scoped JIT runner controller
 
-The trusted UAT workflow runs public PHPNomad source in one-use GitHub Actions
-runners. The controller creates each runner in a fresh LXD virtual machine on
-the existing `worker` host. It copies the runner diagnostics out, deletes the
+The selected proof route uses the private `phpnomad/jit-relay` repository to
+run public PHPNomad source in one-use GitHub Actions runners. The controller
+creates each repository-scoped runner in a fresh LXD virtual machine on the
+existing `worker` host. It copies the runner diagnostics out, deletes the
 guest, and confirms GitHub removed the runner registration. Startup also
 reconciles matching guests or JIT registrations left by an interrupted run.
 
@@ -14,10 +15,61 @@ no host mount, Docker socket, shared namespace, SSH agent, or management
 credential. Docker runs inside the guest.
 
 The controller rejects a symlink, another owner's file, or any token file with
-group or other permissions. The token must
-allow Actions reads for `phpnomad/webonyx-integration` and organization
-self-hosted runner writes. Keep the token on the host and remove it after a
-proof run unless a dedicated GitHub App owns the steady service.
+group or other permissions. For the relay proof, the host token must have only
+the access needed to administer self-hosted runners in the private relay, read
+the two proof workflows, and create commit statuses in
+`phpnomad/webonyx-integration`. The token is never copied into a guest or job.
+Keep it on the host and remove it after the proof.
+
+## Private relay proof
+
+The private repository is `phpnomad/jit-relay`, repository ID `1346438262`.
+Its trusted workflow is `.github/workflows/phpnomad-proof.yml`, workflow ID
+`342306073`. It must be dispatched manually from the immutable
+`phpnomad-jit-relay-proof-2339-v1` tag by `alexstandiford`. The workflow accepts
+only the exact source and GraphQL sibling commits supplied by the operator. It
+has `permissions: {}`, receives no secret, and fetches the public commits
+without credentials.
+
+Before any JIT request, dispatch the existing public hostile workflow from
+`phpnomad-jit-proof-2339-identity-v1`. Give it the private relay run ID, relay
+run attempt, and one exact relay job label. Leave that hostile job queued. The
+controller verifies the private repository, workflow metadata, workflow
+revision and tag, manual event, actors, input-derived run title, run attempt,
+ten distinct jobs, and the queued public hostile control before each JIT
+request.
+
+```bash
+python3 controller.py \
+  --relay \
+  --run-id RELAY_RUN_ID \
+  --trusted-workflow-sha RELAY_WORKFLOW_SHA \
+  --source-sha SOURCE_SHA \
+  --graphql-sha GRAPHQL_SHA \
+  --public-hostile-run-id HOSTILE_RUN_ID \
+  --public-hostile-job-id HOSTILE_JOB_ID \
+  --public-hostile-job-label TRUSTED_JOB_LABEL \
+  --token-file TOKEN_FILE \
+  --log-root LOG_DIRECTORY
+```
+
+The controller uses only the relay repository's JIT, runner-list, and runner
+deletion endpoints. It requires the relay job to name the exact runner and to
+have no organization runner-group assignment. While it waits for the relay
+assignment, and again after the job finishes, it proves the matching-label
+public job remains queued and has no runner or group assignment. Each of the
+ten jobs gets a distinct run-, attempt-, and job-scoped runner in a fresh
+guest. A status is created for each of the eight matrix results only after the
+guest and registration cleanup succeeds. The status targets the exact source
+commit and links the private relay job as evidence.
+
+The Default organization runner group is deliberately closed. It must continue
+to disallow public repositories, contain no selected repository or workflow,
+and contain no runner. Do not reopen it for this proof. Repository runner 21
+must remain offline with its service absent until a successful relay gate
+authorizes its final removal.
+
+## Retained public-route controller
 
 The trusted proof uses workflow ID `241185941`, actor and triggering actor
 `alexstandiford`, and tag `phpnomad-jit-proof-2339-identity-v1`. Create that
@@ -75,7 +127,7 @@ changed registration fails the proof. The controller then stops the listener
 and runs the same diagnostic, guest, and registration cleanup used by trusted
 jobs. The denial mode always exits after this one observation.
 
-JIT generation runs inside the cleanup boundary. If GitHub accepts the JIT POST
+JIT generation runs inside the cleanup boundary for both routes. If GitHub accepts the JIT POST
 but the client cannot receive or decode its response, the controller watches
 for the known runner name for 30 seconds, removes a late registration, and
 proves that the name is absent after the settlement window.

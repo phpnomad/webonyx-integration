@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -6,7 +7,9 @@ import unittest
 from unittest import mock
 
 
-CONTROLLER_PATH = pathlib.Path(__file__).parents[1] / "controller.py"
+CONTROLLER_PATH = pathlib.Path(
+    os.environ.get("PHPNOMAD_CONTROLLER_PATH", pathlib.Path(__file__).parents[1] / "controller.py")
+)
 SPEC = importlib.util.spec_from_file_location("controller", CONTROLLER_PATH)
 assert SPEC and SPEC.loader
 controller = importlib.util.module_from_spec(SPEC)
@@ -78,6 +81,83 @@ def exact_group():
         "restricted_to_workflows": True,
         "selected_workflows": [f"{controller.REPOSITORY}/{controller.WORKFLOW_PATH}@{SHA}"],
     }
+
+
+SOURCE_SHA = "1" * 40
+GRAPHQL_SHA = "2" * 40
+RELAY_SHA = "3" * 40
+
+
+def exact_relay_repository():
+    return {
+        "id": controller.RELAY_REPOSITORY_ID,
+        "full_name": controller.RELAY_REPOSITORY,
+        "private": True,
+        "visibility": "private",
+        "owner": {"login": controller.ORGANIZATION},
+        "archived": False,
+        "disabled": False,
+        "default_branch": "main",
+    }
+
+
+def exact_relay_workflow():
+    return {
+        "id": controller.RELAY_WORKFLOW_ID,
+        "path": controller.RELAY_WORKFLOW_PATH,
+        "name": controller.RELAY_WORKFLOW_NAME,
+        "state": "active",
+    }
+
+
+def exact_relay_run():
+    return {
+        "id": 77,
+        "run_attempt": 2,
+        "path": controller.RELAY_WORKFLOW_PATH,
+        "workflow_id": controller.RELAY_WORKFLOW_ID,
+        "head_sha": RELAY_SHA,
+        "head_branch": controller.RELAY_TRUSTED_REF.removeprefix("refs/tags/"),
+        "event": "workflow_dispatch",
+        "actor": {"login": controller.EXPECTED_ACTOR},
+        "triggering_actor": {"login": controller.EXPECTED_ACTOR},
+        "repository": {"full_name": controller.RELAY_REPOSITORY},
+        "display_title": controller.relay_display_title(SOURCE_SHA, GRAPHQL_SHA),
+    }
+
+
+def relay_jobs(status="queued", conclusion=None):
+    return [
+        {
+            "id": index,
+            "name": name,
+            "run_attempt": 2,
+            "status": status,
+            "conclusion": conclusion,
+            "labels": controller.expected_job_labels(77, 2, label),
+        }
+        for index, (name, label) in enumerate(controller.EXPECTED_JOBS.items(), start=1)
+    ]
+
+
+def exact_public_hostile_for_relay():
+    run = exact_hostile_run()
+    run.update(
+        {
+            "id": 88,
+            "head_sha": controller.PUBLIC_HOSTILE_SHA,
+            "run_attempt": 1,
+        }
+    )
+    return run
+
+
+def exact_public_hostile_job_for_relay():
+    label = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
+    job = exact_hostile_job(77, 2, 1)
+    job.update({"id": 99, "run_id": 88})
+    job["labels"] = controller.expected_job_labels(77, 2, label)
+    return job
 
 
 class RunCommandTest(unittest.TestCase):
@@ -580,6 +660,59 @@ class DenialRequestTest(unittest.TestCase):
             controller.denial_request(self.args(12, 90))
 
 
+class RelayRequestTest(unittest.TestCase):
+    def args(self, relay=False, **changes):
+        values = {
+            "relay": relay,
+            "source_sha": None,
+            "graphql_sha": None,
+            "public_hostile_run_id": None,
+            "public_hostile_job_id": None,
+            "public_hostile_job_label": None,
+        }
+        values.update(changes)
+        return type("Args", (), values)()
+
+    def exact_args(self):
+        return self.args(
+            True,
+            source_sha=SOURCE_SHA,
+            graphql_sha=GRAPHQL_SHA,
+            public_hostile_run_id=88,
+            public_hostile_job_id=99,
+            public_hostile_job_label=controller.EXPECTED_JOBS[
+                "Missing sibling fails, then clean checkout passes"
+            ],
+        )
+
+    def test_regular_mode_has_no_relay_request(self):
+        self.assertIsNone(controller.relay_request(self.args()))
+
+    def test_accepts_only_the_complete_relay_request(self):
+        request = controller.relay_request(self.exact_args())
+        self.assertEqual(request["source_sha"], SOURCE_SHA)
+        self.assertEqual(request["graphql_sha"], GRAPHQL_SHA)
+        self.assertEqual(request["hostile"]["run_id"], 88)
+
+    def test_rejects_relay_options_without_the_explicit_mode(self):
+        with self.assertRaisesRegex(controller.ControllerError, "require --relay"):
+            controller.relay_request(self.args(source_sha=SOURCE_SHA))
+
+    def test_rejects_every_incomplete_relay_request(self):
+        for field in (
+            "source_sha",
+            "graphql_sha",
+            "public_hostile_run_id",
+            "public_hostile_job_id",
+            "public_hostile_job_label",
+        ):
+            with self.subTest(field=field):
+                args = self.exact_args()
+                setattr(args, field, None)
+                with self.assertRaisesRegex(controller.ControllerError, "complete public hostile control"):
+                    controller.relay_request(args)
+
+
 class ValidateDenialControlTest(unittest.TestCase):
     LABEL = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
 
@@ -1017,6 +1150,420 @@ class CleanupTest(unittest.TestCase):
 
         settle.assert_called_once_with(github, "phpnomad-jit-7-1")
         remove.assert_not_called()
+
+
+class RelayRepositoryAndWorkflowTest(unittest.TestCase):
+    def test_accepts_the_exact_private_relay_repository(self):
+        controller.validate_relay_repository(exact_relay_repository())
+
+    def test_rejects_every_repository_identity_or_privacy_drift(self):
+        mutations = {
+            "id": 1,
+            "full_name": "phpnomad/another-relay",
+            "private": False,
+            "visibility": "public",
+            "owner": {"login": "another-owner"},
+            "archived": True,
+            "disabled": True,
+            "default_branch": "develop",
+        }
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                repository = exact_relay_repository()
+                repository[field] = value
+                with self.assertRaises(controller.ControllerError):
+                    controller.validate_relay_repository(repository)
+
+    def test_accepts_the_exact_active_relay_workflow(self):
+        controller.validate_relay_workflow(exact_relay_workflow())
+
+    def test_rejects_every_workflow_identity_or_state_drift(self):
+        mutations = {
+            "id": controller.RELAY_WORKFLOW_ID + 1,
+            "path": ".github/workflows/another.yml",
+            "name": "Another workflow",
+            "state": "disabled_manually",
+        }
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                workflow = exact_relay_workflow()
+                workflow[field] = value
+                with self.assertRaises(controller.ControllerError):
+                    controller.validate_relay_workflow(workflow)
+
+
+class RelayRunIdentityTest(unittest.TestCase):
+    def assert_rejected(self, field, value):
+        run = exact_relay_run()
+        run[field] = value
+        with self.assertRaises(controller.ControllerError):
+            controller.validate_relay_run(run, RELAY_SHA, SOURCE_SHA, GRAPHQL_SHA)
+
+    def test_accepts_exact_workflow_revision_ref_actors_inputs_and_attempt(self):
+        self.assertEqual(
+            controller.validate_relay_run(exact_relay_run(), RELAY_SHA, SOURCE_SHA, GRAPHQL_SHA),
+            2,
+        )
+
+    def test_rejects_another_workflow_path(self):
+        self.assert_rejected("path", controller.WORKFLOW_PATH)
+
+    def test_rejects_another_workflow_id(self):
+        self.assert_rejected("workflow_id", controller.RELAY_WORKFLOW_ID + 1)
+
+    def test_rejects_another_workflow_commit(self):
+        self.assert_rejected("head_sha", "4" * 40)
+
+    def test_rejects_another_workflow_ref(self):
+        self.assert_rejected("head_branch", "main")
+
+    def test_rejects_a_nonmanual_event(self):
+        self.assert_rejected("event", "push")
+
+    def test_rejects_another_actor(self):
+        self.assert_rejected("actor", {"login": "public-contributor"})
+
+    def test_rejects_another_triggering_actor(self):
+        self.assert_rejected("triggering_actor", {"login": "public-contributor"})
+
+    def test_rejects_another_repository(self):
+        self.assert_rejected("repository", {"full_name": controller.REPOSITORY})
+
+    def test_rejects_any_input_drift(self):
+        self.assert_rejected("display_title", controller.relay_display_title("4" * 40, GRAPHQL_SHA))
+
+    def test_rejects_missing_or_nonpositive_attempt(self):
+        for value in (None, 0, "2"):
+            with self.subTest(value=value):
+                self.assert_rejected("run_attempt", value)
+
+    def test_rejects_malformed_expected_commit_inputs(self):
+        for source, sibling in (("A" * 40, GRAPHQL_SHA), (SOURCE_SHA, "short")):
+            with self.subTest(source=source, sibling=sibling):
+                with self.assertRaisesRegex(controller.ControllerError, "40 lowercase"):
+                    controller.validate_relay_run(exact_relay_run(), RELAY_SHA, source, sibling)
+
+
+class RelayApiScopeTest(unittest.TestCase):
+    def test_uses_repository_scoped_jit_without_a_runner_group(self):
+        github = controller.RelayGitHub("hidden")
+        with mock.patch.object(
+            github, "request", return_value={"encoded_jit_config": "one-use-config"}
+        ) as request:
+            result = github.jit_config("phpnomad-jit-77-1", ["self-hosted"])
+
+        self.assertEqual(result, "one-use-config")
+        request.assert_called_once_with(
+            "POST",
+            f"repos/{controller.RELAY_REPOSITORY}/actions/runners/generate-jitconfig",
+            {"name": "phpnomad-jit-77-1", "work_folder": "_work", "labels": ["self-hosted"]},
+        )
+
+    def test_lists_and_removes_only_repository_scoped_runners(self):
+        github = controller.RelayGitHub("hidden")
+        with mock.patch.object(
+            github, "request", side_effect=[{"runners": [{"id": 3}]}, {}]
+        ) as request:
+            self.assertEqual(github.runners(), [{"id": 3}])
+            github.remove_runner(3)
+
+        self.assertEqual(
+            request.call_args_list,
+            [
+                mock.call("GET", f"repos/{controller.RELAY_REPOSITORY}/actions/runners?per_page=100"),
+                mock.call("DELETE", f"repos/{controller.RELAY_REPOSITORY}/actions/runners/3"),
+            ],
+        )
+
+    def test_relay_assignment_requires_no_organization_group(self):
+        job = {
+            "id": 4,
+            "runner_id": 3,
+            "runner_name": "phpnomad-jit-77-1",
+            "runner_group_id": 0,
+            "runner_group_name": "",
+        }
+        controller.validate_job_assignment(job, 3, "phpnomad-jit-77-1", repository_scoped=True)
+        job["runner_group_id"] = controller.RUNNER_GROUP_ID
+        job["runner_group_name"] = controller.RUNNER_GROUP_NAME
+        with self.assertRaisesRegex(controller.ControllerError, "organization runner group"):
+            controller.validate_job_assignment(job, 3, "phpnomad-jit-77-1", repository_scoped=True)
+
+    def test_creates_a_status_only_on_the_exact_public_source_commit(self):
+        github = controller.RelayGitHub("hidden")
+        with mock.patch.object(github, "request", return_value={"id": 8}) as request:
+            github.create_status(SOURCE_SHA, "phpnomad-uat/check", "https://example.test/job", "proof")
+
+        request.assert_called_once_with(
+            "POST",
+            f"repos/{controller.REPOSITORY}/statuses/{SOURCE_SHA}",
+            {
+                "state": "success",
+                "context": "phpnomad-uat/check",
+                "target_url": "https://example.test/job",
+                "description": "proof",
+            },
+        )
+
+
+class RelayHostileControlTest(unittest.TestCase):
+    LABEL = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
+
+    def test_accepts_exact_matching_public_job_only_while_unassigned(self):
+        controller.validate_public_hostile_control(
+            exact_public_hostile_for_relay(),
+            exact_public_hostile_job_for_relay(),
+            77,
+            2,
+            88,
+            99,
+            self.LABEL,
+        )
+
+    def test_rejects_public_assignment_or_label_drift(self):
+        for mutation in ("assignment", "labels"):
+            with self.subTest(mutation=mutation):
+                job = exact_public_hostile_job_for_relay()
+                if mutation == "assignment":
+                    job["runner_id"] = 4
+                else:
+                    job["labels"] = ["self-hosted"]
+                with self.assertRaises(controller.ControllerError):
+                    controller.validate_public_hostile_control(
+                        exact_public_hostile_for_relay(), job, 77, 2, 88, 99, self.LABEL
+                    )
+
+    def test_rejects_public_run_identity_or_attempt_drift(self):
+        for field, value in (("head_sha", "4" * 40), ("run_attempt", 2), ("event", "push")):
+            with self.subTest(field=field):
+                run = exact_public_hostile_for_relay()
+                run[field] = value
+                with self.assertRaises(controller.ControllerError):
+                    controller.validate_public_hostile_control(
+                        run, exact_public_hostile_job_for_relay(), 77, 2, 88, 99, self.LABEL
+                    )
+
+    def test_guarded_jit_revalidates_every_control_before_side_effect(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.repository.return_value = exact_relay_repository()
+        github.workflow.return_value = exact_relay_workflow()
+        github.run.return_value = exact_relay_run()
+        github.jobs.return_value = relay_jobs()
+        github.public_run.return_value = exact_public_hostile_for_relay()
+        github.public_job.return_value = exact_public_hostile_job_for_relay()
+        github.jit_config.return_value = "one-use-config"
+        hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
+
+        result = controller.guarded_relay_jit_config(
+            github,
+            exact_relay_run(),
+            RELAY_SHA,
+            SOURCE_SHA,
+            GRAPHQL_SHA,
+            hostile,
+            "phpnomad-jit-77-1",
+            controller.expected_job_labels(77, 2, self.LABEL),
+        )
+
+        self.assertEqual(result, "one-use-config")
+        github.jit_config.assert_called_once()
+
+    def test_public_assignment_stops_before_repository_jit(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.repository.return_value = exact_relay_repository()
+        github.workflow.return_value = exact_relay_workflow()
+        github.run.return_value = exact_relay_run()
+        github.jobs.return_value = relay_jobs()
+        github.public_run.return_value = exact_public_hostile_for_relay()
+        hostile_job = exact_public_hostile_job_for_relay()
+        hostile_job["runner_id"] = 44
+        github.public_job.return_value = hostile_job
+        hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
+
+        with self.assertRaisesRegex(controller.ControllerError, "acquired a runner"):
+            controller.guarded_relay_jit_config(
+                github,
+                exact_relay_run(),
+                RELAY_SHA,
+                SOURCE_SHA,
+                GRAPHQL_SHA,
+                hostile,
+                "phpnomad-jit-77-1",
+                controller.expected_job_labels(77, 2, self.LABEL),
+            )
+
+        github.jit_config.assert_not_called()
+
+    def test_relay_identity_drift_on_the_immediate_readback_stops_before_jit(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.repository.return_value = exact_relay_repository()
+        github.workflow.return_value = exact_relay_workflow()
+        drifted = exact_relay_run()
+        drifted["head_sha"] = "4" * 40
+        github.run.return_value = drifted
+        hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
+
+        with self.assertRaisesRegex(controller.ControllerError, "trusted workflow commit"):
+            controller.guarded_relay_jit_config(
+                github,
+                exact_relay_run(),
+                RELAY_SHA,
+                SOURCE_SHA,
+                GRAPHQL_SHA,
+                hostile,
+                "phpnomad-jit-77-1",
+                controller.expected_job_labels(77, 2, self.LABEL),
+            )
+        github.jit_config.assert_not_called()
+
+    def test_relay_assignment_is_positive_while_public_job_stays_unassigned(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.run.return_value = exact_relay_run()
+        github.public_run.return_value = exact_public_hostile_for_relay()
+        github.public_job.return_value = exact_public_hostile_job_for_relay()
+        github.job.return_value = {
+            "id": 1,
+            "status": "in_progress",
+            "runner_id": 44,
+            "runner_name": "phpnomad-jit-77-1",
+            "runner_group_id": 0,
+            "runner_group_name": "",
+        }
+        hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
+
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 11]):
+            result = controller.wait_for_relay_assignment(
+                github,
+                exact_relay_run(),
+                1,
+                44,
+                "phpnomad-jit-77-1",
+                RELAY_SHA,
+                SOURCE_SHA,
+                GRAPHQL_SHA,
+                hostile,
+            )
+
+        self.assertEqual(result["runner_id"], 44)
+        github.public_job.assert_called_once_with(99)
+
+    def test_public_assignment_during_positive_observation_stops_the_relay(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.run.return_value = exact_relay_run()
+        github.public_run.return_value = exact_public_hostile_for_relay()
+        hostile_job = exact_public_hostile_job_for_relay()
+        hostile_job["runner_id"] = 44
+        github.public_job.return_value = hostile_job
+        hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
+
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 11]), self.assertRaisesRegex(
+            controller.ControllerError, "acquired a runner"
+        ):
+            controller.wait_for_relay_assignment(
+                github,
+                exact_relay_run(),
+                1,
+                44,
+                "phpnomad-jit-77-1",
+                RELAY_SHA,
+                SOURCE_SHA,
+                GRAPHQL_SHA,
+                hostile,
+            )
+        github.job.assert_not_called()
+
+
+class RelayStatusEvidenceTest(unittest.TestCase):
+    def test_publishes_exact_source_context_and_private_job_evidence_after_cleanup(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        job = relay_jobs(status="completed", conclusion="success")[0]
+        job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
+        relay = {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA}
+        record = {"runner_id": 44, "guest_destroyed": True, "registration_removed": True}
+        github.create_status.return_value = {
+            "id": 501,
+            "state": "success",
+            "sha": SOURCE_SHA,
+            "context": controller.STATUS_CONTEXTS[job["name"]],
+            "target_url": job["html_url"],
+            "description": f"GraphQL {GRAPHQL_SHA[:12]}, relay job {job['id']}",
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            status = controller.publish_relay_status(
+                github, relay, job, record, pathlib.Path(directory) / "statuses.jsonl"
+            )
+
+        self.assertEqual(status["id"], 501)
+        github.create_status.assert_called_once_with(
+            SOURCE_SHA,
+            controller.STATUS_CONTEXTS[job["name"]],
+            job["html_url"],
+            f"GraphQL {GRAPHQL_SHA[:12]}, relay job {job['id']}",
+        )
+
+    def test_does_not_publish_a_public_status_for_contract_jobs(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        job = relay_jobs(status="completed", conclusion="success")[-1]
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(
+                controller.publish_relay_status(
+                    github,
+                    {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA},
+                    job,
+                    {"runner_id": 44},
+                    pathlib.Path(directory) / "statuses.jsonl",
+                )
+            )
+        github.create_status.assert_not_called()
+
+    def test_rejects_a_status_readback_that_does_not_match_the_exact_result(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        github.create_status.return_value = {"id": 501, "state": "pending"}
+        job = relay_jobs(status="completed", conclusion="success")[0]
+        job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
+            controller.ControllerError, "exact success status"
+        ):
+            controller.publish_relay_status(
+                github,
+                {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA},
+                job,
+                {"runner_id": 44, "guest_destroyed": True, "registration_removed": True},
+                pathlib.Path(directory) / "statuses.jsonl",
+            )
+
+    def test_rejects_status_publication_before_cleanup_is_proven(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        job = relay_jobs(status="completed", conclusion="success")[0]
+        job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
+            controller.ControllerError, "cleanup is not proven"
+        ):
+            controller.publish_relay_status(
+                github,
+                {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA},
+                job,
+                {"runner_id": 44},
+                pathlib.Path(directory) / "statuses.jsonl",
+            )
+        github.create_status.assert_not_called()
+
+    def test_rejects_a_nonrelay_evidence_url_before_status(self):
+        github = mock.Mock(spec=controller.RelayGitHub)
+        job = relay_jobs(status="completed", conclusion="success")[0]
+        job["html_url"] = "https://github.com/public/repository/actions/runs/1/job/2"
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
+            controller.ControllerError, "private evidence URL"
+        ):
+            controller.publish_relay_status(
+                github,
+                {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA},
+                job,
+                {"runner_id": 44, "guest_destroyed": True, "registration_removed": True},
+                pathlib.Path(directory) / "statuses.jsonl",
+            )
+        github.create_status.assert_not_called()
 
 
 class WorkflowAttemptBindingTest(unittest.TestCase):

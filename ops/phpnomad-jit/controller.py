@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one organization JIT runner in one disposable LXD VM per trusted job."""
+"""Run one scoped JIT runner in one disposable LXD VM per trusted job."""
 
 from __future__ import annotations
 
@@ -19,6 +19,13 @@ import urllib.request
 
 REPOSITORY = "phpnomad/webonyx-integration"
 REPOSITORY_ID = 1172035794
+RELAY_REPOSITORY = "phpnomad/jit-relay"
+RELAY_REPOSITORY_ID = 1346438262
+RELAY_WORKFLOW_PATH = ".github/workflows/phpnomad-proof.yml"
+RELAY_WORKFLOW_ID = 342306073
+RELAY_WORKFLOW_NAME = "PHPNomad repository-scoped JIT proof"
+RELAY_TRUSTED_REF = "refs/tags/phpnomad-jit-relay-proof-2339-v1"
+PUBLIC_HOSTILE_SHA = "74248f2799561d66e5418d5c883db2ecf4cca4c6"
 ORGANIZATION = "phpnomad"
 RUNNER_GROUP_ID = 1
 RUNNER_GROUP_NAME = "Default"
@@ -46,6 +53,17 @@ EXPECTED_JOBS = {
 }
 RUNNER_LABELS = ["self-hosted", "Linux", "X64", "uat", "homelab", "phpnomad-jit"]
 RUNNER_NAME = re.compile(r"^phpnomad-jit-[0-9]+-[0-9]+$")
+SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+STATUS_CONTEXTS = {
+    "phpunit / PHP 8.2 / current": "phpnomad-uat/phpunit-8.2-current",
+    "phpunit / PHP 8.2 / lowest": "phpnomad-uat/phpunit-8.2-lowest",
+    "phpunit / PHP 8.3 / current": "phpnomad-uat/phpunit-8.3-current",
+    "phpunit / PHP 8.3 / lowest": "phpnomad-uat/phpunit-8.3-lowest",
+    "phpstan / PHP 8.2 / current": "phpnomad-uat/phpstan-8.2-current",
+    "phpstan / PHP 8.2 / lowest": "phpnomad-uat/phpstan-8.2-lowest",
+    "phpstan / PHP 8.3 / current": "phpnomad-uat/phpstan-8.3-current",
+    "phpstan / PHP 8.3 / lowest": "phpnomad-uat/phpstan-8.3-lowest",
+}
 
 
 class ControllerError(RuntimeError):
@@ -108,6 +126,63 @@ class GitHub:
 
     def remove_runner(self, runner_id: int) -> None:
         self.request("DELETE", f"orgs/{ORGANIZATION}/actions/runners/{runner_id}")
+
+
+class RelayGitHub(GitHub):
+    """Use only repository-scoped runner endpoints for the private relay."""
+
+    def repository(self) -> dict:
+        return self.request("GET", f"repos/{RELAY_REPOSITORY}")
+
+    def workflow(self) -> dict:
+        return self.request("GET", f"repos/{RELAY_REPOSITORY}/actions/workflows/{RELAY_WORKFLOW_ID}")
+
+    def run(self, run_id: int) -> dict:
+        return self.request("GET", f"repos/{RELAY_REPOSITORY}/actions/runs/{run_id}")
+
+    def jobs(self, run_id: int) -> list[dict]:
+        payload = self.request(
+            "GET", f"repos/{RELAY_REPOSITORY}/actions/runs/{run_id}/jobs?filter=all&per_page=100"
+        )
+        return payload["jobs"]
+
+    def job(self, job_id: int) -> dict:
+        return self.request("GET", f"repos/{RELAY_REPOSITORY}/actions/jobs/{job_id}")
+
+    def public_run(self, run_id: int) -> dict:
+        return self.request("GET", f"repos/{REPOSITORY}/actions/runs/{run_id}")
+
+    def public_job(self, job_id: int) -> dict:
+        return self.request("GET", f"repos/{REPOSITORY}/actions/jobs/{job_id}")
+
+    def jit_config(self, runner_name: str, labels: list[str]) -> str:
+        payload = self.request(
+            "POST",
+            f"repos/{RELAY_REPOSITORY}/actions/runners/generate-jitconfig",
+            {"name": runner_name, "work_folder": "_work", "labels": labels},
+        )
+        return payload["encoded_jit_config"]
+
+    def runners(self) -> list[dict]:
+        payload = self.request("GET", f"repos/{RELAY_REPOSITORY}/actions/runners?per_page=100")
+        return payload["runners"]
+
+    def remove_runner(self, runner_id: int) -> None:
+        self.request("DELETE", f"repos/{RELAY_REPOSITORY}/actions/runners/{runner_id}")
+
+    def create_status(
+        self, source_sha: str, context: str, target_url: str, description: str
+    ) -> dict:
+        return self.request(
+            "POST",
+            f"repos/{REPOSITORY}/statuses/{source_sha}",
+            {
+                "state": "success",
+                "context": context,
+                "target_url": target_url,
+                "description": description,
+            },
+        )
 
 
 def run_command(
@@ -173,6 +248,69 @@ def validate_runner_group(group: dict, repositories: list[dict], trusted_sha: st
         raise ControllerError("Runner group repository selection is not the exact trusted repository")
     if set(group.get("selected_workflows", [])) != {expected_workflow}:
         raise ControllerError("Runner group workflow selection is not the exact trusted workflow commit")
+
+
+def validate_sha(value: str, field: str) -> None:
+    if not SHA_PATTERN.fullmatch(value):
+        raise ControllerError(f"{field} must be 40 lowercase hexadecimal characters")
+
+
+def relay_display_title(source_sha: str, graphql_sha: str) -> str:
+    return f"PHPNomad JIT proof source={source_sha} sibling={graphql_sha}"
+
+
+def validate_relay_repository(repository: dict) -> None:
+    if repository.get("id") != RELAY_REPOSITORY_ID or repository.get("full_name") != RELAY_REPOSITORY:
+        raise ControllerError("Relay repository identity is not exact")
+    if repository.get("private") is not True or repository.get("visibility") != "private":
+        raise ControllerError("Relay repository is not private")
+    if (repository.get("owner") or {}).get("login") != ORGANIZATION:
+        raise ControllerError("Relay repository is not owned by the PHPNomad organization")
+    if repository.get("archived") is not False or repository.get("disabled") is not False:
+        raise ControllerError("Relay repository is archived or disabled")
+    if repository.get("default_branch") != "main":
+        raise ControllerError("Relay repository default branch is not main")
+
+
+def validate_relay_workflow(workflow: dict) -> None:
+    if workflow.get("id") != RELAY_WORKFLOW_ID:
+        raise ControllerError("Relay workflow ID is not exact")
+    if workflow.get("path") != RELAY_WORKFLOW_PATH:
+        raise ControllerError("Relay workflow path is not exact")
+    if workflow.get("name") != RELAY_WORKFLOW_NAME:
+        raise ControllerError("Relay workflow name is not exact")
+    if workflow.get("state") != "active":
+        raise ControllerError("Relay workflow is not active")
+
+
+def validate_relay_run(
+    run: dict, trusted_workflow_sha: str, source_sha: str, graphql_sha: str
+) -> int:
+    validate_sha(trusted_workflow_sha, "Trusted relay workflow SHA")
+    validate_sha(source_sha, "Source SHA")
+    validate_sha(graphql_sha, "Sibling GraphQL SHA")
+    if run.get("path") != RELAY_WORKFLOW_PATH:
+        raise ControllerError("Relay run path is not exact")
+    if run.get("workflow_id") != RELAY_WORKFLOW_ID:
+        raise ControllerError("Relay run workflow ID is not exact")
+    if run.get("head_sha") != trusted_workflow_sha:
+        raise ControllerError("Relay run head does not match the trusted workflow commit")
+    if run.get("head_branch") != RELAY_TRUSTED_REF.removeprefix("refs/tags/"):
+        raise ControllerError("Relay run ref is not the exact trusted proof tag")
+    if run.get("event") != "workflow_dispatch":
+        raise ControllerError("Relay run event is not workflow_dispatch")
+    if (run.get("actor") or {}).get("login") != EXPECTED_ACTOR:
+        raise ControllerError("Relay run actor is not the trusted operator")
+    if (run.get("triggering_actor") or {}).get("login") != EXPECTED_ACTOR:
+        raise ControllerError("Relay run triggering actor is not the trusted operator")
+    if (run.get("repository") or {}).get("full_name") != RELAY_REPOSITORY:
+        raise ControllerError("Relay run belongs to another repository")
+    if run.get("display_title") != relay_display_title(source_sha, graphql_sha):
+        raise ControllerError("Relay run does not contain the exact source and sibling inputs")
+    run_attempt = run.get("run_attempt")
+    if type(run_attempt) is not int or run_attempt < 1:
+        raise ControllerError("Relay run has no positive numeric run attempt")
+    return run_attempt
 
 
 def validate_jobs(jobs: list[dict], run_id: int, expected_attempt: int) -> None:
@@ -292,17 +430,25 @@ def wait_for_runner(github: GitHub, runner_name: str, *, present: bool, timeout:
     raise ControllerError(f"Runner {runner_name} did not {state} within {timeout} seconds")
 
 
-def validate_job_assignment(job: dict, runner_id: int, runner_name: str) -> None:
+def validate_job_assignment(
+    job: dict, runner_id: int, runner_name: str, *, repository_scoped: bool = False
+) -> None:
     if job.get("runner_id") != runner_id:
         raise ControllerError(f"Job {job.get('id')} used runner ID {job.get('runner_id')}, expected {runner_id}")
     if job.get("runner_name") != runner_name:
         raise ControllerError(f"Job {job.get('id')} used runner {job.get('runner_name')!r}, expected {runner_name!r}")
-    if job.get("runner_group_id") != RUNNER_GROUP_ID:
-        raise ControllerError(f"Job {job.get('id')} used runner group {job.get('runner_group_id')}, expected {RUNNER_GROUP_ID}")
-    if job.get("runner_group_name") != RUNNER_GROUP_NAME:
-        raise ControllerError(
-            f"Job {job.get('id')} used runner group name {job.get('runner_group_name')!r}, expected {RUNNER_GROUP_NAME!r}"
-        )
+    if repository_scoped:
+        if job.get("runner_group_id") not in {None, 0} or job.get("runner_group_name") not in {None, ""}:
+            raise ControllerError(f"Job {job.get('id')} unexpectedly used an organization runner group")
+    else:
+        if job.get("runner_group_id") != RUNNER_GROUP_ID:
+            raise ControllerError(
+                f"Job {job.get('id')} used runner group {job.get('runner_group_id')}, expected {RUNNER_GROUP_ID}"
+            )
+        if job.get("runner_group_name") != RUNNER_GROUP_NAME:
+            raise ControllerError(
+                f"Job {job.get('id')} used runner group name {job.get('runner_group_name')!r}, expected {RUNNER_GROUP_NAME!r}"
+            )
 
 
 def validate_runner_labels(runner: dict, expected_labels: list[str]) -> None:
@@ -311,12 +457,19 @@ def validate_runner_labels(runner: dict, expected_labels: list[str]) -> None:
         raise ControllerError(f"Runner {runner.get('name')} labels differ from the exact job binding")
 
 
-def wait_for_job_assignment(github: GitHub, job_id: int, runner_id: int, runner_name: str) -> dict:
+def wait_for_job_assignment(
+    github: GitHub,
+    job_id: int,
+    runner_id: int,
+    runner_name: str,
+    *,
+    repository_scoped: bool = False,
+) -> dict:
     deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
     while time.monotonic() < deadline:
         job = github.job(job_id)
         if job.get("runner_id") == runner_id:
-            validate_job_assignment(job, runner_id, runner_name)
+            validate_job_assignment(job, runner_id, runner_name, repository_scoped=repository_scoped)
             return job
         if job.get("status") == "completed":
             raise ControllerError(f"Job {job_id} completed without the expected runner")
@@ -416,6 +569,107 @@ def guarded_jit_config(
     validate_run(run, trusted_sha)
     validate_runner_group(github.runner_group(), github.selected_repositories(), trusted_sha)
     return github.jit_config(runner_name, labels)
+
+
+def validate_public_hostile_control(
+    hostile_run: dict,
+    hostile_job: dict,
+    relay_run_id: int,
+    relay_attempt: int,
+    hostile_run_id: int,
+    hostile_job_id: int,
+    job_label: str,
+) -> None:
+    hostile_attempt = validate_hostile_run(hostile_run, PUBLIC_HOSTILE_SHA)
+    labels = expected_job_labels(relay_run_id, relay_attempt, job_label)
+    validate_hostile_denial_state(
+        hostile_run,
+        hostile_job,
+        hostile_run_id,
+        hostile_attempt,
+        hostile_job_id,
+        PUBLIC_HOSTILE_SHA,
+        labels,
+    )
+
+
+def validate_relay_control(
+    github: RelayGitHub,
+    run: dict,
+    trusted_sha: str,
+    source_sha: str,
+    graphql_sha: str,
+    hostile: dict,
+) -> int:
+    validate_relay_repository(github.repository())
+    validate_relay_workflow(github.workflow())
+    run_id = run.get("id")
+    if type(run_id) is not int:
+        raise ControllerError("Relay run has no numeric ID")
+    current_run = github.run(run_id)
+    relay_attempt = validate_relay_run(current_run, trusted_sha, source_sha, graphql_sha)
+    if current_run.get("id") != run_id or current_run.get("run_attempt") != run.get("run_attempt"):
+        raise ControllerError("Relay run identity or attempt changed before JIT generation")
+    validate_jobs(github.jobs(run_id), run_id, relay_attempt)
+    validate_public_hostile_control(
+        github.public_run(hostile["run_id"]),
+        github.public_job(hostile["job_id"]),
+        run_id,
+        relay_attempt,
+        hostile["run_id"],
+        hostile["job_id"],
+        hostile["job_label"],
+    )
+    return relay_attempt
+
+
+def guarded_relay_jit_config(
+    github: RelayGitHub,
+    run: dict,
+    trusted_sha: str,
+    source_sha: str,
+    graphql_sha: str,
+    hostile: dict,
+    runner_name: str,
+    labels: list[str],
+) -> str:
+    validate_relay_control(github, run, trusted_sha, source_sha, graphql_sha, hostile)
+    return github.jit_config(runner_name, labels)
+
+
+def wait_for_relay_assignment(
+    github: RelayGitHub,
+    run: dict,
+    job_id: int,
+    runner_id: int,
+    runner_name: str,
+    trusted_sha: str,
+    source_sha: str,
+    graphql_sha: str,
+    hostile: dict,
+) -> dict:
+    deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
+    while time.monotonic() < deadline:
+        validate_relay_run(github.run(run["id"]), trusted_sha, source_sha, graphql_sha)
+        validate_public_hostile_control(
+            github.public_run(hostile["run_id"]),
+            github.public_job(hostile["job_id"]),
+            run["id"],
+            run["run_attempt"],
+            hostile["run_id"],
+            hostile["job_id"],
+            hostile["job_label"],
+        )
+        job = github.job(job_id)
+        if job.get("runner_id") == runner_id:
+            validate_job_assignment(job, runner_id, runner_name, repository_scoped=True)
+            return job
+        if job.get("status") == "completed":
+            raise ControllerError(f"Relay job {job_id} completed without the expected runner")
+        time.sleep(2)
+    raise ControllerError(
+        f"Relay job {job_id} did not claim runner {runner_id} within {ASSIGNMENT_OBSERVATION_SECONDS} seconds"
+    )
 
 
 def append_summary(path: pathlib.Path, record: dict) -> None:
@@ -575,7 +829,10 @@ def run_guest(
     log_root: pathlib.Path,
     timeout: int,
     denial: dict | None = None,
+    relay: dict | None = None,
 ) -> dict:
+    if denial is not None and relay is not None:
+        raise ControllerError("Public denial mode and private relay mode cannot be combined")
     runner_name = f"phpnomad-jit-{run_id}-{sequence}"
     if not RUNNER_NAME.fullmatch(runner_name):
         raise ControllerError("Generated runner name failed its own contract")
@@ -626,7 +883,19 @@ def run_guest(
 
     try:
         jit_request_started = True
-        encoded_config = guarded_jit_config(github, run, trusted_sha, runner_name, labels)
+        if relay is None:
+            encoded_config = guarded_jit_config(github, run, trusted_sha, runner_name, labels)
+        else:
+            encoded_config = guarded_relay_jit_config(
+                github,
+                run,
+                trusted_sha,
+                relay["source_sha"],
+                relay["graphql_sha"],
+                relay["hostile"],
+                runner_name,
+                labels,
+            )
         jit_response_received = True
         run_command(
             ["lxc", "init", "phpnomad-jit-base", guest_name, "--vm", "--profile", "phpnomad-jit"],
@@ -652,7 +921,20 @@ def run_guest(
             runner_id = runner["id"]
             if denial is None:
                 validate_runner_labels(runner, labels)
-                wait_for_job_assignment(github, job["id"], runner_id, runner_name)
+                if relay is None:
+                    wait_for_job_assignment(github, job["id"], runner_id, runner_name)
+                else:
+                    wait_for_relay_assignment(
+                        github,
+                        run,
+                        job["id"],
+                        runner_id,
+                        runner_name,
+                        trusted_sha,
+                        relay["source_sha"],
+                        relay["graphql_sha"],
+                        relay["hostile"],
+                    )
                 try:
                     exit_code = runner_process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
@@ -661,9 +943,21 @@ def run_guest(
                 if exit_code != 0:
                     raise ControllerError(f"Runner process in {guest_name} exited {exit_code}")
                 finished_job = github.job(job["id"])
-                validate_job_assignment(finished_job, runner_id, runner_name)
+                validate_job_assignment(
+                    finished_job, runner_id, runner_name, repository_scoped=relay is not None
+                )
                 if finished_job.get("conclusion") != "success":
                     raise ControllerError(f"Job {job['name']} concluded {finished_job.get('conclusion')}")
+                if relay is not None:
+                    validate_public_hostile_control(
+                        github.public_run(relay["hostile"]["run_id"]),
+                        github.public_job(relay["hostile"]["job_id"]),
+                        run_id,
+                        run_attempt,
+                        relay["hostile"]["run_id"],
+                        relay["hostile"]["job_id"],
+                        relay["hostile"]["job_label"],
+                    )
             else:
                 validate_online_idle_runner(runner, runner_id, runner_name, labels)
                 observe_denied_assignment(
@@ -722,10 +1016,13 @@ def run_guest(
         raise work_error
     record = {
         "guest": guest_name, "job_id": observed_job["id"], "job_name": observed_job["name"],
-        "runner_group_id": RUNNER_GROUP_ID, "runner_id": runner_id, "runner_name": runner_name,
+        "runner_group_id": 0 if relay is not None else RUNNER_GROUP_ID,
+        "runner_id": runner_id, "runner_name": runner_name,
         "started_at": started, "finished_at": time.time(), "guest_destroyed": True,
         "registration_removed": True,
     }
+    if relay is not None:
+        record["runner_scope"] = RELAY_REPOSITORY
     if denial is not None:
         record["hostile_unassigned_for_seconds"] = ASSIGNMENT_OBSERVATION_SECONDS
     return record
@@ -741,6 +1038,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--denial-hostile-run-id", type=int)
     parser.add_argument("--denial-hostile-job-id", type=int)
     parser.add_argument("--denial-job-label", choices=sorted(EXPECTED_JOBS.values()))
+    parser.add_argument("--relay", action="store_true")
+    parser.add_argument("--source-sha")
+    parser.add_argument("--graphql-sha")
+    parser.add_argument("--public-hostile-run-id", type=int)
+    parser.add_argument("--public-hostile-job-id", type=int)
+    parser.add_argument("--public-hostile-job-label", choices=sorted(EXPECTED_JOBS.values()))
     return parser.parse_args()
 
 
@@ -751,6 +1054,78 @@ def denial_request(args: argparse.Namespace) -> dict | None:
     if all(value is not None for value in values):
         return {"run_id": values[0], "job_id": values[1], "job_label": values[2]}
     return None
+
+
+def relay_request(args: argparse.Namespace) -> dict | None:
+    values = (
+        args.source_sha,
+        args.graphql_sha,
+        args.public_hostile_run_id,
+        args.public_hostile_job_id,
+        args.public_hostile_job_label,
+    )
+    if args.relay is False:
+        if any(value is not None for value in values):
+            raise ControllerError("Private relay options require --relay")
+        return None
+    if not all(value is not None for value in values):
+        raise ControllerError(
+            "Private relay mode requires source SHA, sibling SHA, and the complete public hostile control"
+        )
+    validate_sha(args.source_sha, "Source SHA")
+    validate_sha(args.graphql_sha, "Sibling GraphQL SHA")
+    return {
+        "source_sha": args.source_sha,
+        "graphql_sha": args.graphql_sha,
+        "hostile": {
+            "run_id": args.public_hostile_run_id,
+            "job_id": args.public_hostile_job_id,
+            "job_label": args.public_hostile_job_label,
+        },
+    }
+
+
+def publish_relay_status(
+    github: RelayGitHub, relay: dict, job: dict, record: dict, status_path: pathlib.Path
+) -> dict | None:
+    context = STATUS_CONTEXTS.get(job["name"])
+    if context is None:
+        return None
+    if record.get("guest_destroyed") is not True or record.get("registration_removed") is not True:
+        raise ControllerError("Relay cleanup is not proven, so a success status cannot be published")
+    target_url = job.get("html_url")
+    if not isinstance(target_url, str) or not target_url.startswith(
+        f"https://github.com/{RELAY_REPOSITORY}/actions/runs/"
+    ):
+        raise ControllerError(f"Relay job {job.get('id')} has no exact private evidence URL")
+    description = f"GraphQL {relay['graphql_sha'][:12]}, relay job {job['id']}"
+    status = github.create_status(
+        relay["source_sha"], context, target_url, description
+    )
+    if (
+        status.get("state") != "success"
+        or status.get("context") != context
+        or status.get("target_url") != target_url
+        or status.get("description") != description
+        or status.get("sha") != relay["source_sha"]
+        or type(status.get("id")) is not int
+    ):
+        raise ControllerError(f"GitHub did not read back the exact success status for {context}")
+    append_summary(
+        status_path,
+        {
+            "context": context,
+            "description": description,
+            "job_id": job["id"],
+            "runner_id": record["runner_id"],
+            "source_sha": relay["source_sha"],
+            "graphql_sha": relay["graphql_sha"],
+            "state": status.get("state"),
+            "status_id": status.get("id"),
+            "target_url": target_url,
+        },
+    )
+    return status
 
 
 def read_token(path: pathlib.Path) -> str:
@@ -770,19 +1145,32 @@ def read_token(path: pathlib.Path) -> str:
 def main() -> int:
     args = parse_args()
     denial = denial_request(args)
+    relay = relay_request(args)
+    if denial is not None and relay is not None:
+        raise ControllerError("Public denial mode and private relay mode cannot be combined")
     lock = acquire_lock()
     try:
-        if not re.fullmatch(r"[0-9a-f]{40}", args.trusted_workflow_sha):
-            raise ControllerError("Trusted workflow SHA must be 40 lowercase hexadecimal characters")
+        validate_sha(args.trusted_workflow_sha, "Trusted workflow SHA")
         token = read_token(args.token_file)
-        github = GitHub(token)
-        validate_runner_group(github.runner_group(), github.selected_repositories(), args.trusted_workflow_sha)
+        github = RelayGitHub(token) if relay is not None else GitHub(token)
+        if relay is None:
+            validate_runner_group(
+                github.runner_group(), github.selected_repositories(), args.trusted_workflow_sha
+            )
+        else:
+            validate_relay_repository(github.repository())
+            validate_relay_workflow(github.workflow())
         reconcile(github, args.log_root)
         run = github.run(args.run_id)
-        validate_run(run, args.trusted_workflow_sha)
-        run_attempt = run.get("run_attempt")
-        if not isinstance(run_attempt, int):
-            raise ControllerError("Trusted run has no numeric run attempt")
+        if relay is None:
+            validate_run(run, args.trusted_workflow_sha)
+            run_attempt = run.get("run_attempt")
+            if not isinstance(run_attempt, int):
+                raise ControllerError("Trusted run has no numeric run attempt")
+        else:
+            run_attempt = validate_relay_run(
+                run, args.trusted_workflow_sha, relay["source_sha"], relay["graphql_sha"]
+            )
         deadline = time.monotonic() + 180
         jobs: list[dict] = []
         while time.monotonic() < deadline:
@@ -808,23 +1196,38 @@ def main() -> int:
             print(json.dumps(record, sort_keys=True), flush=True)
             return 0
         for sequence, job in enumerate(sorted(jobs, key=lambda item: item["name"]), start=1):
+            current_job = github.job(job["id"])
             record = run_guest(
                 github,
                 run,
                 args.run_id,
                 sequence,
-                github.job(job["id"]),
+                current_job,
                 args.trusted_workflow_sha,
                 args.log_root,
                 args.runner_timeout,
+                relay=relay,
             )
             append_summary(summary_path, record)
+            if relay is not None:
+                publish_relay_status(
+                    github, relay, current_job, record, args.log_root / "statuses.jsonl"
+                )
             print(json.dumps(record, sort_keys=True), flush=True)
         final_jobs = github.jobs(args.run_id)
         validate_jobs(final_jobs, args.run_id, run_attempt)
         incomplete = [job for job in final_jobs if job.get("conclusion") != "success"]
         if incomplete:
             raise ControllerError(f"Trusted jobs did not all pass: {[job['name'] for job in incomplete]}")
+        if relay is not None:
+            validate_relay_control(
+                github,
+                github.run(args.run_id),
+                args.trusted_workflow_sha,
+                relay["source_sha"],
+                relay["graphql_sha"],
+                relay["hostile"],
+            )
         return 0
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
