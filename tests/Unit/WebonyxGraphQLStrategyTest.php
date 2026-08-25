@@ -6,6 +6,8 @@ use GraphQL\Error\ClientAware;
 use GraphQL\Error\CoercionError;
 use GraphQL\Error\Error;
 use GraphQL\Error\ProvidesExtensions;
+use GraphQL\Language\AST\OperationDefinitionNode;
+use GraphQL\Language\Parser;
 use Mockery;
 use PHPUnit\Framework\TestCase;
 use PHPNomad\Di\Interfaces\InstanceProvider;
@@ -222,6 +224,63 @@ class WebonyxGraphQLStrategyTest extends TestCase
             ],
             'Variable "$input" has an invalid value at "input.items[1].subject". Expected a value compatible with type "String!".',
         ];
+
+        $associativeKeySentinel = 'ASSOCIATIVE-KEY-SENTINEL-2327-NEVER-RETURN';
+        yield 'associative string key rejected inside list' => [
+            $associativeKeySentinel,
+            [
+                'input' => [
+                    'nested' => ['subject' => 'safe value'],
+                    'items' => [
+                        $associativeKeySentinel => ['subject' => ['secret' => 'unsafe value']],
+                    ],
+                ],
+            ],
+            'Variable "$input" has an invalid value at "input.items". Expected a value compatible with type "[PrivacyNestedInput!]".',
+        ];
+
+        $integerKeySentinel = '987654321';
+        yield 'non-list integer key rejected inside list' => [
+            $integerKeySentinel,
+            [
+                'input' => [
+                    'nested' => ['subject' => 'safe value'],
+                    'items' => [
+                        987654321 => ['subject' => ['secret' => 'unsafe value']],
+                    ],
+                ],
+            ],
+            'Variable "$input" has an invalid value at "input.items". Expected a value compatible with type "[PrivacyNestedInput!]".',
+        ];
+
+        $unknownFieldSentinel = 'UNKNOWN-FIELD-SENTINEL-2327-NEVER-RETURN';
+        yield 'unknown input field omitted from safe path' => [
+            $unknownFieldSentinel,
+            [
+                'input' => [
+                    'nested' => [
+                        'subject' => 'safe value',
+                        $unknownFieldSentinel => 'unsafe value',
+                    ],
+                ],
+            ],
+            'Variable "$input" has an invalid value at "input.nested". Expected a value compatible with type "PrivacyNestedInput!".',
+        ];
+
+        $matrixSentinel = 'MATRIX-SENTINEL-2327-NEVER-RETURN';
+        yield 'object rejected after nested list transitions' => [
+            $matrixSentinel,
+            [
+                'input' => [
+                    'nested' => ['subject' => 'safe value'],
+                    'matrix' => [[
+                        ['subject' => 'safe value'],
+                        ['subject' => ['secret' => $matrixSentinel]],
+                    ]],
+                ],
+            ],
+            'Variable "$input" has an invalid value at "input.matrix[0][1].subject". Expected a value compatible with type "String!".',
+        ];
     }
 
     public function testCoercionErrorOmitsCustomScalarExtensions(): void
@@ -230,7 +289,7 @@ class WebonyxGraphQLStrategyTest extends TestCase
         $customScalarError = new class($sentinel) extends \RuntimeException implements ClientAware, ProvidesExtensions {
             public function __construct(private string $sentinel)
             {
-                parent::__construct('Custom scalar rejected the value.');
+                parent::__construct("Custom scalar rejected {$sentinel}.");
             }
 
             public function isClientSafe(): bool
@@ -268,6 +327,82 @@ class WebonyxGraphQLStrategyTest extends TestCase
         $this->assertSame([
             'message' => 'A variable has an invalid value. The value does not match the declared input type.',
         ], $result);
+    }
+
+    public function testDirectCoercionErrorOmitsRejectedValue(): void
+    {
+        $sentinel = 'DIRECT-COERCION-SENTINEL-2327-NEVER-RETURN';
+        $coercionError = CoercionError::make(
+            "Custom scalar rejected {$sentinel}.",
+            ['nested', 'subject'],
+            ['secret' => $sentinel]
+        );
+        $strategy = new WebonyxGraphQLStrategy($this->createContainer(new \stdClass()));
+        $formatError = new \ReflectionMethod($strategy, 'formatError');
+
+        $result = $formatError->invoke($strategy, $coercionError);
+
+        $this->assertIsArray($result);
+        $this->assertStringNotContainsString($sentinel, json_encode($result, JSON_THROW_ON_ERROR));
+        $this->assertSame([
+            'message' => 'A variable has an invalid value. The value does not match the declared input type.',
+        ], $result);
+    }
+
+    public function testMalformedCoercionPathFallsBackToVariableContext(): void
+    {
+        $sentinel = 'MALFORMED-PATH-SENTINEL-2327-NEVER-RETURN';
+        $resolver = new CountingFieldResolver();
+        $strategy = $this->createPrivacyInputStrategy(
+            $this->createContainer($resolver),
+            CountingFieldResolver::class
+        );
+        $context = $this->createContext();
+        $query = 'mutation Protect($input: PrivacyInput!) { protect(input: $input) }';
+        $variables = ['input' => ['nested' => ['subject' => 'safe value']]];
+        $strategy->execute($query, $variables, $context);
+
+        $document = Parser::parse($query);
+        $operation = $document->definitions[0];
+        $this->assertInstanceOf(OperationDefinitionNode::class, $operation);
+        $variableDefinition = $operation->variableDefinitions[0];
+        $coercionError = $this->makeMalformedCoercionError($sentinel);
+        $error = new Error(
+            "Variable \"\$input\" got an invalid value {$sentinel}.",
+            $variableDefinition,
+            null,
+            [],
+            null,
+            $coercionError,
+            ['rejectedValue' => $sentinel]
+        );
+        $formatError = new \ReflectionMethod($strategy, 'formatError');
+
+        $result = $formatError->invoke($strategy, $error, $variables);
+
+        $this->assertIsArray($result);
+        $this->assertStringNotContainsString($sentinel, json_encode($result, JSON_THROW_ON_ERROR));
+        $this->assertSame([
+            'message' => 'Variable "$input" has an invalid value at "input". Expected a value compatible with type "PrivacyInput!".',
+            'locations' => [['line' => 1, 'column' => 18]],
+        ], $result);
+    }
+
+    private function makeMalformedCoercionError(string $sentinel): CoercionError
+    {
+        $make = new \ReflectionMethod(CoercionError::class, 'make');
+        $error = $make->invoke(
+            null,
+            "Custom scalar rejected {$sentinel}.",
+            [['secret' => $sentinel]],
+            ['secret' => $sentinel]
+        );
+
+        if (! $error instanceof CoercionError) {
+            throw new \LogicException('CoercionError::make() returned an unexpected value.');
+        }
+
+        return $error;
     }
 
     public function testExecuteKeepsValidationErrorShape(): void
@@ -341,6 +476,7 @@ class WebonyxGraphQLStrategyTest extends TestCase
                     input PrivacyInput {
                         nested: PrivacyNestedInput!
                         items: [PrivacyNestedInput!]
+                        matrix: [[PrivacyNestedInput!]!]
                     }
                     extend type Mutation { protect(input: PrivacyInput!): Boolean! }
                     GRAPHQL;

@@ -8,6 +8,7 @@ use GraphQL\Error\FormattedError;
 use GraphQL\Executor\Executor;
 use GraphQL\GraphQL;
 use GraphQL\Language\AST\VariableDefinitionNode;
+use GraphQL\Type\Definition\InputObjectField;
 use GraphQL\Type\Definition\InputObjectType;
 use GraphQL\Type\Definition\ListOfType;
 use GraphQL\Type\Definition\NonNull;
@@ -44,12 +45,13 @@ class WebonyxGraphQLStrategy implements GraphQLStrategy
         }
 
         $result = GraphQL::executeQuery($this->schema, $query, null, $context, $variables);
-        $result->setErrorFormatter(fn(\Throwable $error): array => $this->formatError($error));
+        $result->setErrorFormatter(fn(\Throwable $error): array => $this->formatError($error, $variables));
 
         return $result->toArray();
     }
 
     /**
+     * @param array<string, mixed> $variables
      * @return array{
      *     message: string,
      *     locations?: array<int, array{line: int, column: int}>,
@@ -57,7 +59,7 @@ class WebonyxGraphQLStrategy implements GraphQLStrategy
      *     extensions?: array<string, mixed>
      * }
      */
-    private function formatError(\Throwable $error): array
+    private function formatError(\Throwable $error, array $variables = []): array
     {
         $formattedError = FormattedError::createFromException($error);
         $coercionError = $error instanceof CoercionError
@@ -83,8 +85,14 @@ class WebonyxGraphQLStrategy implements GraphQLStrategy
         }
 
         $variableName = $variableDefinition->variable->name->value;
-        $inputPath = $variableName . ($coercionError->printInputPath() ?? '');
-        $expectedType = $this->findExpectedInputType($variableDefinition, $coercionError);
+        $inputContext = $this->findSafeInputContext(
+            $variableName,
+            $variableDefinition,
+            $coercionError,
+            $variables
+        );
+        $inputPath = $inputContext['path'];
+        $expectedType = $inputContext['type'];
         $reason = $expectedType === null
             ? 'The value does not match the declared input type.'
             : "Expected a value compatible with type \"{$expectedType}\".";
@@ -92,6 +100,79 @@ class WebonyxGraphQLStrategy implements GraphQLStrategy
         $formattedError['message'] = "Variable \"\${$variableName}\" has an invalid value at \"{$inputPath}\". {$reason}";
 
         return $formattedError;
+    }
+
+    /**
+     * @param array<string, mixed> $variables
+     * @return array{path: string, type: ?Type}
+     */
+    private function findSafeInputContext(
+        string $variableName,
+        VariableDefinitionNode $variableDefinition,
+        CoercionError $coercionError,
+        array $variables
+    ): array {
+        $safePath = $variableName;
+        if ($this->schema === null || ! array_key_exists($variableName, $variables)) {
+            return ['path' => $safePath, 'type' => null];
+        }
+
+        $type = AST::typeFromAST([$this->schema, 'getType'], $variableDefinition->type);
+        if ($type === null) {
+            return ['path' => $safePath, 'type' => null];
+        }
+
+        $value = $variables[$variableName];
+        foreach ($coercionError->inputPath ?? [] as $segment) {
+            $unwrappedType = $type;
+            while ($unwrappedType instanceof NonNull) {
+                $unwrappedType = $unwrappedType->getWrappedType();
+            }
+
+            if (is_int($segment)) {
+                if (
+                    ! $unwrappedType instanceof ListOfType
+                    || ! is_array($value)
+                    || ! array_is_list($value)
+                    || ! array_key_exists($segment, $value)
+                ) {
+                    return ['path' => $safePath, 'type' => $type];
+                }
+
+                $safePath .= "[{$segment}]";
+                $type = $unwrappedType->getWrappedType();
+                $value = $value[$segment];
+
+                continue;
+            }
+
+            if (! $unwrappedType instanceof InputObjectType) {
+                return ['path' => $safePath, 'type' => $type];
+            }
+
+            $field = $this->findInputField($unwrappedType, $segment);
+            if ($field === null) {
+                return ['path' => $safePath, 'type' => $type];
+            }
+
+            $inputObject = $value instanceof \stdClass
+                ? get_object_vars($value)
+                : (is_array($value) ? $value : null);
+            if ($inputObject === null || ! array_key_exists($field->name, $inputObject)) {
+                return ['path' => $safePath, 'type' => $type];
+            }
+
+            $safePath .= ".{$field->name}";
+            $type = $field->getType();
+            $value = $inputObject[$field->name];
+        }
+
+        return ['path' => $safePath, 'type' => $type];
+    }
+
+    private function findInputField(InputObjectType $type, mixed $segment): ?InputObjectField
+    {
+        return is_string($segment) ? $type->findField($segment) : null;
     }
 
     private function findVariableDefinition(Error $error): ?VariableDefinitionNode
@@ -103,50 +184,6 @@ class WebonyxGraphQLStrategy implements GraphQLStrategy
         }
 
         return null;
-    }
-
-    private function findExpectedInputType(
-        VariableDefinitionNode $variableDefinition,
-        CoercionError $coercionError
-    ): ?Type {
-        if ($this->schema === null) {
-            return null;
-        }
-
-        $type = AST::typeFromAST([$this->schema, 'getType'], $variableDefinition->type);
-        if ($type === null) {
-            return null;
-        }
-
-        foreach ($coercionError->inputPath ?? [] as $segment) {
-            $unwrappedType = $type;
-            while ($unwrappedType instanceof NonNull) {
-                $unwrappedType = $unwrappedType->getWrappedType();
-            }
-
-            if (is_int($segment)) {
-                if (! $unwrappedType instanceof ListOfType) {
-                    return $type;
-                }
-
-                $type = $unwrappedType->getWrappedType();
-
-                continue;
-            }
-
-            if (! $unwrappedType instanceof InputObjectType) {
-                return $type;
-            }
-
-            $field = $unwrappedType->findField($segment);
-            if ($field === null) {
-                return $type;
-            }
-
-            $type = $field->getType();
-        }
-
-        return $type;
     }
 
     private function buildSchema(): Schema
