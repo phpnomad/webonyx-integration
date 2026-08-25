@@ -78,10 +78,36 @@ MUTATIONS = [
         "RelayApiScopeTest.test_uses_repository_scoped_jit_without_a_runner_group",
     ),
     (
-        "repository assignment accepts an organization group",
-        '        if job.get("runner_group_id") not in {None, 0} or job.get("runner_group_name") not in {None, ""}:',
-        '        if False:',
-        "RelayApiScopeTest.test_relay_assignment_requires_no_organization_group",
+        "repository runner membership guard removed",
+        "    if len(matching) != 1:",
+        "    if False:",
+        "RelayApiScopeTest.test_rejects_an_assigned_runner_absent_from_the_relay_repository_set",
+    ),
+    (
+        "observed group evidence fabricated",
+        '        "runner_group_id": job["runner_group_id"],\n'
+        '        "runner_group_name": job["runner_group_name"],',
+        '        "runner_group_id": 0,\n'
+        '        "runner_group_name": "",',
+        "RelayApiScopeTest.test_preserves_the_real_group_fields_as_observation_not_scope_evidence",
+    ),
+    (
+        "credential repository scope guard removed",
+        '    if observed != [{"id": expected_id, "full_name": expected_repository}]:',
+        "    if False:",
+        "CredentialEvidenceTest.test_live_repository_readback_must_contain_only_the_named_repository",
+    ),
+    (
+        "credential reuse guard removed",
+        '    if relay_credential["token"] == public_credential["token"]:',
+        "    if False:",
+        "CredentialEvidenceTest.test_prepare_rejects_token_value_reuse_across_distinct_files",
+    ),
+    (
+        "public client receives relay administration credential",
+        '    public_github = PublicGitHub(public_credential["token"])',
+        '    public_github = PublicGitHub(relay_credential["token"])',
+        "CredentialEvidenceTest.test_prepare_builds_distinct_clients_and_preserves_safe_readbacks",
     ),
     (
         "public hostile assignment check removed",

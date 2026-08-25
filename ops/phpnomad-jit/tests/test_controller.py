@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 import os
 import pathlib
 import subprocess
@@ -158,6 +160,32 @@ def exact_public_hostile_job_for_relay():
     job.update({"id": 99, "run_id": 88})
     job["labels"] = controller.expected_job_labels(77, 2, label)
     return job
+
+
+def exact_relay_runner(runner_id=44, runner_name="phpnomad-jit-77-1"):
+    label = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
+    return {
+        "id": runner_id,
+        "name": runner_name,
+        "status": "online",
+        "busy": True,
+        "labels": [
+            {"name": value}
+            for value in controller.expected_job_labels(77, 2, label)
+        ],
+    }
+
+
+def real_repository_scoped_job_fixture():
+    return {
+        "id": 97801627845,
+        "status": "completed",
+        "conclusion": "success",
+        "runner_id": 21,
+        "runner_name": "worker-phpnomad",
+        "runner_group_id": 1,
+        "runner_group_name": "Default",
+    }
 
 
 class RunCommandTest(unittest.TestCase):
@@ -930,6 +958,309 @@ class TokenAndLockTest(unittest.TestCase):
                     first.close()
 
 
+class CredentialRequestTest(unittest.TestCase):
+    def args(self, **changes):
+        values = {
+            "token_file": None,
+            "relay_token_file": None,
+            "relay_credential_evidence": None,
+            "public_token_file": None,
+            "public_credential_evidence": None,
+        }
+        values.update(changes)
+        return type("Args", (), values)()
+
+    def relay_files(self):
+        return {
+            "relay_token_file": pathlib.Path("relay.token"),
+            "relay_credential_evidence": pathlib.Path("relay.json"),
+            "public_token_file": pathlib.Path("public.token"),
+            "public_credential_evidence": pathlib.Path("public.json"),
+        }
+
+    def test_organization_mode_keeps_its_one_explicit_token(self):
+        args = self.args(token_file=pathlib.Path("organization.token"))
+        self.assertIsNone(controller.credential_request(args, None))
+
+    def test_relay_mode_rejects_the_shared_token_option(self):
+        args = self.args(token_file=pathlib.Path("shared.token"), **self.relay_files())
+        with self.assertRaisesRegex(controller.ControllerError, "rejects the shared"):
+            controller.credential_request(args, {"relay": True})
+
+    def test_relay_mode_requires_four_distinct_file_roles(self):
+        for field in self.relay_files():
+            with self.subTest(field=field):
+                files = self.relay_files()
+                files[field] = None
+                with self.assertRaisesRegex(controller.ControllerError, "distinct relay and public"):
+                    controller.credential_request(self.args(**files), {"relay": True})
+
+    def test_relay_mode_returns_the_exact_split_file_roles(self):
+        files = self.relay_files()
+        result = controller.credential_request(self.args(**files), {"relay": True})
+        self.assertEqual(result["relay_token_file"], files["relay_token_file"])
+        self.assertEqual(result["public_token_file"], files["public_token_file"])
+
+
+class CredentialEvidenceTest(unittest.TestCase):
+    NOW = controller.datetime(2026, 8, 25, 18, 0, tzinfo=controller.timezone.utc)
+
+    def evidence(self, repository, repository_id, permissions, minutes=60):
+        expires = self.NOW + controller.timedelta(minutes=minutes)
+        return {
+            "credential_type": controller.CREDENTIAL_TYPE,
+            "creation_response": {
+                "repositories": [{"id": repository_id, "full_name": repository}],
+                "permissions": permissions,
+                "expires_at": expires.isoformat().replace("+00:00", "Z"),
+            },
+            "revocation": controller.CREDENTIAL_REVOCATION,
+        }
+
+    def files(self, directory, prefix, token, evidence):
+        token_path = pathlib.Path(directory) / f"{prefix}.token"
+        evidence_path = pathlib.Path(directory) / f"{prefix}.json"
+        token_path.write_text(token, encoding="utf-8")
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+        token_path.chmod(0o600)
+        evidence_path.chmod(0o600)
+        return token_path, evidence_path
+
+    def load_relay(self, token_path, evidence_path):
+        return controller.load_credential(
+            "relay",
+            token_path,
+            evidence_path,
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+            now=self.NOW,
+        )
+
+    def test_accepts_exact_repository_permissions_expiry_modes_and_revocation(self):
+        evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            token_path, evidence_path = self.files(directory, "relay", "relay-secret", evidence)
+            credential = self.load_relay(token_path, evidence_path)
+
+        self.assertEqual(credential["repository"], controller.RELAY_REPOSITORY)
+        self.assertEqual(credential["permissions"], controller.RELAY_CREDENTIAL_PERMISSIONS)
+        self.assertEqual(credential["token_file"]["mode"], "0600")
+        self.assertEqual(credential["evidence_file"]["mode"], "0600")
+        self.assertEqual(credential["revocation"], controller.CREDENTIAL_REVOCATION)
+
+    def test_rejects_cross_repository_or_permission_authority(self):
+        mutations = (
+            (
+                controller.REPOSITORY,
+                controller.RELAY_REPOSITORY_ID,
+                controller.RELAY_CREDENTIAL_PERMISSIONS,
+            ),
+            (
+                controller.RELAY_REPOSITORY,
+                controller.RELAY_REPOSITORY_ID,
+                controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+            ),
+        )
+        for repository, repository_id, permissions in mutations:
+            with self.subTest(repository=repository, permissions=permissions):
+                evidence = self.evidence(repository, repository_id, permissions)
+                with tempfile.TemporaryDirectory() as directory:
+                    paths = self.files(directory, "relay", "relay-secret", evidence)
+                    with self.assertRaises(controller.ControllerError):
+                        self.load_relay(*paths)
+
+    def test_rejects_credential_evidence_containing_the_token(self):
+        evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        evidence["creation_response"]["token"] = "must-not-be-preserved"
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.files(directory, "relay", "relay-secret", evidence)
+            with self.assertRaisesRegex(controller.ControllerError, "contains a secret"):
+                self.load_relay(*paths)
+
+    def test_rejects_nonexact_file_modes(self):
+        evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        for target in ("token", "evidence"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                token_path, evidence_path = self.files(directory, "relay", "relay-secret", evidence)
+                (token_path if target == "token" else evidence_path).chmod(0o640)
+                with self.assertRaisesRegex(controller.ControllerError, "exact mode 0600"):
+                    self.load_relay(token_path, evidence_path)
+
+    def test_rejects_expired_or_implausibly_long_installation_tokens(self):
+        for minutes in (5, 120):
+            with self.subTest(minutes=minutes):
+                evidence = self.evidence(
+                    controller.RELAY_REPOSITORY,
+                    controller.RELAY_REPOSITORY_ID,
+                    controller.RELAY_CREDENTIAL_PERMISSIONS,
+                    minutes=minutes,
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    paths = self.files(directory, "relay", "relay-secret", evidence)
+                    with self.assertRaisesRegex(controller.ControllerError, "45-to-65-minute"):
+                        self.load_relay(*paths)
+
+    def test_live_repository_readback_must_contain_only_the_named_repository(self):
+        exact = [{"id": controller.RELAY_REPOSITORY_ID, "full_name": controller.RELAY_REPOSITORY}]
+        self.assertEqual(
+            controller.validate_credential_repository_readback(
+                "relay", exact, controller.RELAY_REPOSITORY, controller.RELAY_REPOSITORY_ID
+            ),
+            exact,
+        )
+        with self.assertRaisesRegex(controller.ControllerError, "live repository readback"):
+            controller.validate_credential_repository_readback(
+                "relay",
+                exact + [{"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}],
+                controller.RELAY_REPOSITORY,
+                controller.RELAY_REPOSITORY_ID,
+            )
+
+    def test_prepare_rejects_token_value_reuse_across_distinct_files(self):
+        relay_evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        public_evidence = self.evidence(
+            controller.REPOSITORY,
+            controller.REPOSITORY_ID,
+            controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            relay_token, relay_json = self.files(directory, "relay", "same-secret", relay_evidence)
+            public_token, public_json = self.files(directory, "public", "same-secret", public_evidence)
+            request = {
+                "relay_token_file": relay_token,
+                "relay_evidence_file": relay_json,
+                "public_token_file": public_token,
+                "public_evidence_file": public_json,
+            }
+            with self.assertRaisesRegex(controller.ControllerError, "reuse one token value"):
+                controller.prepare_relay_credentials(
+                    request, pathlib.Path(directory), now=self.NOW
+                )
+
+    def test_prepare_builds_distinct_clients_and_preserves_safe_readbacks(self):
+        relay_evidence = self.evidence(
+            controller.RELAY_REPOSITORY,
+            controller.RELAY_REPOSITORY_ID,
+            controller.RELAY_CREDENTIAL_PERMISSIONS,
+        )
+        public_evidence = self.evidence(
+            controller.REPOSITORY,
+            controller.REPOSITORY_ID,
+            controller.PUBLIC_CREDENTIAL_PERMISSIONS,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            relay_token, relay_json = self.files(directory, "relay", "relay-secret", relay_evidence)
+            public_token, public_json = self.files(directory, "public", "public-secret", public_evidence)
+            request = {
+                "relay_token_file": relay_token,
+                "relay_evidence_file": relay_json,
+                "public_token_file": public_token,
+                "public_evidence_file": public_json,
+            }
+            with mock.patch.object(
+                controller.RelayGitHub,
+                "installation_repositories",
+                return_value=[{"id": controller.RELAY_REPOSITORY_ID, "full_name": controller.RELAY_REPOSITORY}],
+            ), mock.patch.object(
+                controller.PublicGitHub,
+                "installation_repositories",
+                return_value=[{"id": controller.REPOSITORY_ID, "full_name": controller.REPOSITORY}],
+            ):
+                state = controller.prepare_relay_credentials(
+                    request, pathlib.Path(directory), now=self.NOW
+                )
+                audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(encoding="utf-8")
+
+        self.assertIsInstance(state["relay_github"], controller.RelayGitHub)
+        self.assertIsInstance(state["public_github"], controller.PublicGitHub)
+        self.assertNotEqual(state["relay_github"].token, state["public_github"].token)
+        self.assertNotIn("relay-secret", audit)
+        self.assertNotIn("public-secret", audit)
+
+    def test_clients_expose_no_cross_repository_privileged_method(self):
+        relay = controller.RelayGitHub("relay-secret")
+        public = controller.PublicGitHub("public-secret")
+        self.assertFalse(hasattr(relay, "create_status"))
+        self.assertFalse(hasattr(public, "jit_config"))
+        self.assertFalse(hasattr(public, "remove_runner"))
+
+    def test_revocation_verifies_both_tokens_and_removes_both_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            relay_path = pathlib.Path(directory) / "relay.token"
+            public_path = pathlib.Path(directory) / "public.token"
+            relay_path.write_text("relay-secret", encoding="utf-8")
+            public_path.write_text("public-secret", encoding="utf-8")
+            relay_path.chmod(0o600)
+            public_path.chmod(0o600)
+            relay_client = mock.Mock(spec=controller.RelayGitHub)
+            public_client = mock.Mock(spec=controller.PublicGitHub)
+            relay_client.revoke_and_verify.return_value = {"delete_status": 204, "verification_status": 401}
+            public_client.revoke_and_verify.return_value = {"delete_status": 204, "verification_status": 401}
+            state = {
+                "relay": {
+                    "token": "relay-secret", "token_path": relay_path,
+                    "repository": controller.RELAY_REPOSITORY,
+                    "permissions": controller.RELAY_CREDENTIAL_PERMISSIONS, "expires_at": "expiry",
+                },
+                "public": {
+                    "token": "public-secret", "token_path": public_path,
+                    "repository": controller.REPOSITORY,
+                    "permissions": controller.PUBLIC_CREDENTIAL_PERMISSIONS, "expires_at": "expiry",
+                },
+                "relay_github": relay_client,
+                "public_github": public_client,
+            }
+
+            controller.revoke_relay_credentials(state, pathlib.Path(directory))
+            audit = (pathlib.Path(directory) / "credentials.jsonl").read_text(encoding="utf-8")
+
+        self.assertFalse(relay_path.exists())
+        self.assertFalse(public_path.exists())
+        self.assertEqual(audit.count('"phase": "revoked"'), 2)
+        relay_client.revoke_and_verify.assert_called_once_with()
+        public_client.revoke_and_verify.assert_called_once_with()
+
+    def test_transport_requires_204_revocation_and_401_invalidity_readback(self):
+        deleted = mock.MagicMock()
+        deleted.__enter__.return_value.status = 204
+        deleted.__enter__.return_value.read.return_value = b""
+        denied = controller.urllib.error.HTTPError(
+            "https://api.github.com/installation/repositories",
+            401,
+            "Bad credentials",
+            {},
+            io.BytesIO(b"{}"),
+        )
+        github = controller.GitHubTransport("temporary-secret")
+
+        with mock.patch.object(
+            controller.urllib.request, "urlopen", side_effect=[deleted, denied]
+        ) as urlopen:
+            readback = github.revoke_and_verify()
+
+        self.assertEqual(
+            readback, {"delete_status": 204, "verification_status": 401}
+        )
+        self.assertEqual(urlopen.call_count, 2)
+
+
 class CleanupTest(unittest.TestCase):
     def test_destroy_guest_requires_absence_readback(self):
         completed = subprocess.CompletedProcess(["lxc"], 0, "", "")
@@ -1275,22 +1606,39 @@ class RelayApiScopeTest(unittest.TestCase):
             ],
         )
 
-    def test_relay_assignment_requires_no_organization_group(self):
-        job = {
-            "id": 4,
-            "runner_id": 3,
-            "runner_name": "phpnomad-jit-77-1",
-            "runner_group_id": 0,
-            "runner_group_name": "",
-        }
-        controller.validate_job_assignment(job, 3, "phpnomad-jit-77-1", repository_scoped=True)
-        job["runner_group_id"] = controller.RUNNER_GROUP_ID
-        job["runner_group_name"] = controller.RUNNER_GROUP_NAME
-        with self.assertRaisesRegex(controller.ControllerError, "organization runner group"):
-            controller.validate_job_assignment(job, 3, "phpnomad-jit-77-1", repository_scoped=True)
+    def test_accepts_the_real_group_fields_when_repository_membership_proves_scope(self):
+        job = real_repository_scoped_job_fixture()
+        runner = {"id": 21, "name": "worker-phpnomad"}
+
+        result = controller.validate_relay_job_assignment(
+            job, 21, "worker-phpnomad", [runner]
+        )
+
+        self.assertIs(result, runner)
+        self.assertEqual(job["runner_group_id"], 1)
+        self.assertEqual(job["runner_group_name"], "Default")
+
+    def test_rejects_an_assigned_runner_absent_from_the_relay_repository_set(self):
+        job = real_repository_scoped_job_fixture()
+        with self.assertRaisesRegex(controller.ControllerError, "not an exact member"):
+            controller.validate_relay_job_assignment(
+                job, 21, "worker-phpnomad", [{"id": 44, "name": "another-runner"}]
+            )
+
+    def test_preserves_the_real_group_fields_as_observation_not_scope_evidence(self):
+        self.assertEqual(
+            controller.observed_runner_group(real_repository_scoped_job_fixture()),
+            {"runner_group_id": 1, "runner_group_name": "Default"},
+        )
+
+    def test_rejects_fabricated_or_incomplete_group_evidence(self):
+        job = real_repository_scoped_job_fixture()
+        job.pop("runner_group_name")
+        with self.assertRaisesRegex(controller.ControllerError, "complete runner-group readback"):
+            controller.observed_runner_group(job)
 
     def test_creates_a_status_only_on_the_exact_public_source_commit(self):
-        github = controller.RelayGitHub("hidden")
+        github = controller.PublicGitHub("hidden")
         with mock.patch.object(github, "request", return_value={"id": 8}) as request:
             github.create_status(SOURCE_SHA, "phpnomad-uat/check", "https://example.test/job", "proof")
 
@@ -1345,17 +1693,19 @@ class RelayHostileControlTest(unittest.TestCase):
 
     def test_guarded_jit_revalidates_every_control_before_side_effect(self):
         github = mock.Mock(spec=controller.RelayGitHub)
+        public_github = mock.Mock(spec=controller.PublicGitHub)
         github.repository.return_value = exact_relay_repository()
         github.workflow.return_value = exact_relay_workflow()
         github.run.return_value = exact_relay_run()
         github.jobs.return_value = relay_jobs()
-        github.public_run.return_value = exact_public_hostile_for_relay()
-        github.public_job.return_value = exact_public_hostile_job_for_relay()
+        public_github.run.return_value = exact_public_hostile_for_relay()
+        public_github.job.return_value = exact_public_hostile_job_for_relay()
         github.jit_config.return_value = "one-use-config"
         hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
 
         result = controller.guarded_relay_jit_config(
             github,
+            public_github,
             exact_relay_run(),
             RELAY_SHA,
             SOURCE_SHA,
@@ -1370,19 +1720,21 @@ class RelayHostileControlTest(unittest.TestCase):
 
     def test_public_assignment_stops_before_repository_jit(self):
         github = mock.Mock(spec=controller.RelayGitHub)
+        public_github = mock.Mock(spec=controller.PublicGitHub)
         github.repository.return_value = exact_relay_repository()
         github.workflow.return_value = exact_relay_workflow()
         github.run.return_value = exact_relay_run()
         github.jobs.return_value = relay_jobs()
-        github.public_run.return_value = exact_public_hostile_for_relay()
+        public_github.run.return_value = exact_public_hostile_for_relay()
         hostile_job = exact_public_hostile_job_for_relay()
         hostile_job["runner_id"] = 44
-        github.public_job.return_value = hostile_job
+        public_github.job.return_value = hostile_job
         hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
 
         with self.assertRaisesRegex(controller.ControllerError, "acquired a runner"):
             controller.guarded_relay_jit_config(
                 github,
+                public_github,
                 exact_relay_run(),
                 RELAY_SHA,
                 SOURCE_SHA,
@@ -1396,6 +1748,7 @@ class RelayHostileControlTest(unittest.TestCase):
 
     def test_relay_identity_drift_on_the_immediate_readback_stops_before_jit(self):
         github = mock.Mock(spec=controller.RelayGitHub)
+        public_github = mock.Mock(spec=controller.PublicGitHub)
         github.repository.return_value = exact_relay_repository()
         github.workflow.return_value = exact_relay_workflow()
         drifted = exact_relay_run()
@@ -1406,6 +1759,7 @@ class RelayHostileControlTest(unittest.TestCase):
         with self.assertRaisesRegex(controller.ControllerError, "trusted workflow commit"):
             controller.guarded_relay_jit_config(
                 github,
+                public_github,
                 exact_relay_run(),
                 RELAY_SHA,
                 SOURCE_SHA,
@@ -1418,22 +1772,25 @@ class RelayHostileControlTest(unittest.TestCase):
 
     def test_relay_assignment_is_positive_while_public_job_stays_unassigned(self):
         github = mock.Mock(spec=controller.RelayGitHub)
+        public_github = mock.Mock(spec=controller.PublicGitHub)
         github.run.return_value = exact_relay_run()
-        github.public_run.return_value = exact_public_hostile_for_relay()
-        github.public_job.return_value = exact_public_hostile_job_for_relay()
+        public_github.run.return_value = exact_public_hostile_for_relay()
+        public_github.job.return_value = exact_public_hostile_job_for_relay()
+        github.runners.return_value = [exact_relay_runner()]
         github.job.return_value = {
             "id": 1,
             "status": "in_progress",
             "runner_id": 44,
             "runner_name": "phpnomad-jit-77-1",
-            "runner_group_id": 0,
-            "runner_group_name": "",
+            "runner_group_id": 1,
+            "runner_group_name": "Default",
         }
         hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
 
         with mock.patch.object(controller.time, "monotonic", side_effect=[10, 11]):
-            result = controller.wait_for_relay_assignment(
+            job, repository_runner = controller.wait_for_relay_assignment(
                 github,
+                public_github,
                 exact_relay_run(),
                 1,
                 44,
@@ -1444,16 +1801,19 @@ class RelayHostileControlTest(unittest.TestCase):
                 hostile,
             )
 
-        self.assertEqual(result["runner_id"], 44)
-        github.public_job.assert_called_once_with(99)
+        self.assertEqual(job["runner_id"], 44)
+        self.assertEqual(job["runner_group_id"], 1)
+        self.assertEqual(repository_runner["id"], 44)
+        public_github.job.assert_called_once_with(99)
 
     def test_public_assignment_during_positive_observation_stops_the_relay(self):
         github = mock.Mock(spec=controller.RelayGitHub)
+        public_github = mock.Mock(spec=controller.PublicGitHub)
         github.run.return_value = exact_relay_run()
-        github.public_run.return_value = exact_public_hostile_for_relay()
+        public_github.run.return_value = exact_public_hostile_for_relay()
         hostile_job = exact_public_hostile_job_for_relay()
         hostile_job["runner_id"] = 44
-        github.public_job.return_value = hostile_job
+        public_github.job.return_value = hostile_job
         hostile = {"run_id": 88, "job_id": 99, "job_label": self.LABEL}
 
         with mock.patch.object(controller.time, "monotonic", side_effect=[10, 11]), self.assertRaisesRegex(
@@ -1461,6 +1821,7 @@ class RelayHostileControlTest(unittest.TestCase):
         ):
             controller.wait_for_relay_assignment(
                 github,
+                public_github,
                 exact_relay_run(),
                 1,
                 44,
@@ -1475,7 +1836,7 @@ class RelayHostileControlTest(unittest.TestCase):
 
 class RelayStatusEvidenceTest(unittest.TestCase):
     def test_publishes_exact_source_context_and_private_job_evidence_after_cleanup(self):
-        github = mock.Mock(spec=controller.RelayGitHub)
+        github = mock.Mock(spec=controller.PublicGitHub)
         job = relay_jobs(status="completed", conclusion="success")[0]
         job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
         relay = {"source_sha": SOURCE_SHA, "graphql_sha": GRAPHQL_SHA}
@@ -1503,7 +1864,7 @@ class RelayStatusEvidenceTest(unittest.TestCase):
         )
 
     def test_does_not_publish_a_public_status_for_contract_jobs(self):
-        github = mock.Mock(spec=controller.RelayGitHub)
+        github = mock.Mock(spec=controller.PublicGitHub)
         job = relay_jobs(status="completed", conclusion="success")[-1]
         with tempfile.TemporaryDirectory() as directory:
             self.assertIsNone(
@@ -1518,7 +1879,7 @@ class RelayStatusEvidenceTest(unittest.TestCase):
         github.create_status.assert_not_called()
 
     def test_rejects_a_status_readback_that_does_not_match_the_exact_result(self):
-        github = mock.Mock(spec=controller.RelayGitHub)
+        github = mock.Mock(spec=controller.PublicGitHub)
         github.create_status.return_value = {"id": 501, "state": "pending"}
         job = relay_jobs(status="completed", conclusion="success")[0]
         job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
@@ -1534,7 +1895,7 @@ class RelayStatusEvidenceTest(unittest.TestCase):
             )
 
     def test_rejects_status_publication_before_cleanup_is_proven(self):
-        github = mock.Mock(spec=controller.RelayGitHub)
+        github = mock.Mock(spec=controller.PublicGitHub)
         job = relay_jobs(status="completed", conclusion="success")[0]
         job["html_url"] = f"https://github.com/{controller.RELAY_REPOSITORY}/actions/runs/77/job/1"
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
@@ -1550,7 +1911,7 @@ class RelayStatusEvidenceTest(unittest.TestCase):
         github.create_status.assert_not_called()
 
     def test_rejects_a_nonrelay_evidence_url_before_status(self):
-        github = mock.Mock(spec=controller.RelayGitHub)
+        github = mock.Mock(spec=controller.PublicGitHub)
         job = relay_jobs(status="completed", conclusion="success")[0]
         job["html_url"] = "https://github.com/public/repository/actions/runs/1/job/2"
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(

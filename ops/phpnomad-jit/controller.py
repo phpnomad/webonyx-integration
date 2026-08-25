@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 REPOSITORY = "phpnomad/webonyx-integration"
 REPOSITORY_ID = 1172035794
@@ -64,13 +65,32 @@ STATUS_CONTEXTS = {
     "phpstan / PHP 8.3 / current": "phpnomad-uat/phpstan-8.3-current",
     "phpstan / PHP 8.3 / lowest": "phpnomad-uat/phpstan-8.3-lowest",
 }
+RELAY_CREDENTIAL_PERMISSIONS = {
+    "actions": "read",
+    "administration": "write",
+    "metadata": "read",
+}
+PUBLIC_CREDENTIAL_PERMISSIONS = {
+    "actions": "read",
+    "metadata": "read",
+    "statuses": "write",
+}
+CREDENTIAL_TYPE = "github_app_installation_token"
+CREDENTIAL_REVOCATION = {
+    "method": "DELETE",
+    "path": "/installation/token",
+    "verification_path": "/installation/repositories",
+    "expected_status": 401,
+}
+MIN_CREDENTIAL_LIFETIME = timedelta(minutes=45)
+MAX_CREDENTIAL_LIFETIME = timedelta(minutes=65)
 
 
 class ControllerError(RuntimeError):
     pass
 
 
-class GitHub:
+class GitHubTransport:
     def __init__(self, token: str) -> None:
         self.token = token
 
@@ -94,6 +114,65 @@ class GitHub:
             message = error.read().decode(errors="replace")
             raise ControllerError(f"GitHub API {method} {path} failed with {error.code}: {message}") from error
         return {} if not payload else json.loads(payload)
+
+    def request_status(self, method: str, path: str) -> int:
+        request = urllib.request.Request(
+            f"https://api.github.com/{path.lstrip('/')}",
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "phpnomad-jit-controller/1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+                return response.status
+        except urllib.error.HTTPError as error:
+            error.read()
+            raise ControllerError(
+                f"GitHub API {method} {path} failed with {error.code}"
+            ) from error
+
+    def installation_repositories(self) -> list[dict]:
+        payload = self.request("GET", "installation/repositories?per_page=100")
+        return payload["repositories"]
+
+    def revoke_and_verify(self) -> dict:
+        delete_status = self.request_status("DELETE", "installation/token")
+        if delete_status != 204:
+            raise ControllerError(
+                f"Credential revocation returned unexpected status {delete_status}"
+            )
+        request = urllib.request.Request(
+            "https://api.github.com/installation/repositories?per_page=100",
+            method="GET",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "phpnomad-jit-controller/1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+        except urllib.error.HTTPError as error:
+            error.read()
+            if error.code == CREDENTIAL_REVOCATION["expected_status"]:
+                return {
+                    "delete_status": delete_status,
+                    "verification_status": error.code,
+                }
+            raise ControllerError(
+                f"Revoked credential returned unexpected status {error.code}"
+            ) from error
+        raise ControllerError("Credential remained valid after its revocation request")
+
+
+class GitHub(GitHubTransport):
 
     def run(self, run_id: int) -> dict:
         return self.request("GET", f"repos/{REPOSITORY}/actions/runs/{run_id}")
@@ -128,7 +207,7 @@ class GitHub:
         self.request("DELETE", f"orgs/{ORGANIZATION}/actions/runners/{runner_id}")
 
 
-class RelayGitHub(GitHub):
+class RelayGitHub(GitHubTransport):
     """Use only repository-scoped runner endpoints for the private relay."""
 
     def repository(self) -> dict:
@@ -149,12 +228,6 @@ class RelayGitHub(GitHub):
     def job(self, job_id: int) -> dict:
         return self.request("GET", f"repos/{RELAY_REPOSITORY}/actions/jobs/{job_id}")
 
-    def public_run(self, run_id: int) -> dict:
-        return self.request("GET", f"repos/{REPOSITORY}/actions/runs/{run_id}")
-
-    def public_job(self, job_id: int) -> dict:
-        return self.request("GET", f"repos/{REPOSITORY}/actions/jobs/{job_id}")
-
     def jit_config(self, runner_name: str, labels: list[str]) -> str:
         payload = self.request(
             "POST",
@@ -169,6 +242,15 @@ class RelayGitHub(GitHub):
 
     def remove_runner(self, runner_id: int) -> None:
         self.request("DELETE", f"repos/{RELAY_REPOSITORY}/actions/runners/{runner_id}")
+
+class PublicGitHub(GitHubTransport):
+    """Read public proof state and write only public commit statuses."""
+
+    def run(self, run_id: int) -> dict:
+        return self.request("GET", f"repos/{REPOSITORY}/actions/runs/{run_id}")
+
+    def job(self, job_id: int) -> dict:
+        return self.request("GET", f"repos/{REPOSITORY}/actions/jobs/{job_id}")
 
     def create_status(
         self, source_sha: str, context: str, target_url: str, description: str
@@ -430,25 +512,48 @@ def wait_for_runner(github: GitHub, runner_name: str, *, present: bool, timeout:
     raise ControllerError(f"Runner {runner_name} did not {state} within {timeout} seconds")
 
 
-def validate_job_assignment(
-    job: dict, runner_id: int, runner_name: str, *, repository_scoped: bool = False
-) -> None:
+def validate_job_identity(job: dict, runner_id: int, runner_name: str) -> None:
     if job.get("runner_id") != runner_id:
         raise ControllerError(f"Job {job.get('id')} used runner ID {job.get('runner_id')}, expected {runner_id}")
     if job.get("runner_name") != runner_name:
         raise ControllerError(f"Job {job.get('id')} used runner {job.get('runner_name')!r}, expected {runner_name!r}")
-    if repository_scoped:
-        if job.get("runner_group_id") not in {None, 0} or job.get("runner_group_name") not in {None, ""}:
-            raise ControllerError(f"Job {job.get('id')} unexpectedly used an organization runner group")
-    else:
-        if job.get("runner_group_id") != RUNNER_GROUP_ID:
-            raise ControllerError(
-                f"Job {job.get('id')} used runner group {job.get('runner_group_id')}, expected {RUNNER_GROUP_ID}"
-            )
-        if job.get("runner_group_name") != RUNNER_GROUP_NAME:
-            raise ControllerError(
-                f"Job {job.get('id')} used runner group name {job.get('runner_group_name')!r}, expected {RUNNER_GROUP_NAME!r}"
-            )
+
+
+def validate_job_assignment(job: dict, runner_id: int, runner_name: str) -> None:
+    validate_job_identity(job, runner_id, runner_name)
+    if job.get("runner_group_id") != RUNNER_GROUP_ID:
+        raise ControllerError(
+            f"Job {job.get('id')} used runner group {job.get('runner_group_id')}, expected {RUNNER_GROUP_ID}"
+        )
+    if job.get("runner_group_name") != RUNNER_GROUP_NAME:
+        raise ControllerError(
+            f"Job {job.get('id')} used runner group name {job.get('runner_group_name')!r}, expected {RUNNER_GROUP_NAME!r}"
+        )
+
+
+def validate_relay_job_assignment(
+    job: dict, runner_id: int, runner_name: str, repository_runners: list[dict]
+) -> dict:
+    validate_job_identity(job, runner_id, runner_name)
+    matching = [
+        runner
+        for runner in repository_runners
+        if runner.get("id") == runner_id and runner.get("name") == runner_name
+    ]
+    if len(matching) != 1:
+        raise ControllerError(
+            f"Runner {runner_id} named {runner_name!r} is not an exact member of {RELAY_REPOSITORY}"
+        )
+    return matching[0]
+
+
+def observed_runner_group(job: dict) -> dict:
+    if "runner_group_id" not in job or "runner_group_name" not in job:
+        raise ControllerError(f"Job {job.get('id')} has no complete runner-group readback")
+    return {
+        "runner_group_id": job["runner_group_id"],
+        "runner_group_name": job["runner_group_name"],
+    }
 
 
 def validate_runner_labels(runner: dict, expected_labels: list[str]) -> None:
@@ -462,14 +567,12 @@ def wait_for_job_assignment(
     job_id: int,
     runner_id: int,
     runner_name: str,
-    *,
-    repository_scoped: bool = False,
 ) -> dict:
     deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
     while time.monotonic() < deadline:
         job = github.job(job_id)
         if job.get("runner_id") == runner_id:
-            validate_job_assignment(job, runner_id, runner_name, repository_scoped=repository_scoped)
+            validate_job_assignment(job, runner_id, runner_name)
             return job
         if job.get("status") == "completed":
             raise ControllerError(f"Job {job_id} completed without the expected runner")
@@ -595,6 +698,7 @@ def validate_public_hostile_control(
 
 def validate_relay_control(
     github: RelayGitHub,
+    public_github: PublicGitHub,
     run: dict,
     trusted_sha: str,
     source_sha: str,
@@ -612,8 +716,8 @@ def validate_relay_control(
         raise ControllerError("Relay run identity or attempt changed before JIT generation")
     validate_jobs(github.jobs(run_id), run_id, relay_attempt)
     validate_public_hostile_control(
-        github.public_run(hostile["run_id"]),
-        github.public_job(hostile["job_id"]),
+        public_github.run(hostile["run_id"]),
+        public_github.job(hostile["job_id"]),
         run_id,
         relay_attempt,
         hostile["run_id"],
@@ -625,6 +729,7 @@ def validate_relay_control(
 
 def guarded_relay_jit_config(
     github: RelayGitHub,
+    public_github: PublicGitHub,
     run: dict,
     trusted_sha: str,
     source_sha: str,
@@ -633,12 +738,15 @@ def guarded_relay_jit_config(
     runner_name: str,
     labels: list[str],
 ) -> str:
-    validate_relay_control(github, run, trusted_sha, source_sha, graphql_sha, hostile)
+    validate_relay_control(
+        github, public_github, run, trusted_sha, source_sha, graphql_sha, hostile
+    )
     return github.jit_config(runner_name, labels)
 
 
 def wait_for_relay_assignment(
     github: RelayGitHub,
+    public_github: PublicGitHub,
     run: dict,
     job_id: int,
     runner_id: int,
@@ -647,13 +755,13 @@ def wait_for_relay_assignment(
     source_sha: str,
     graphql_sha: str,
     hostile: dict,
-) -> dict:
+) -> tuple[dict, dict]:
     deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
     while time.monotonic() < deadline:
         validate_relay_run(github.run(run["id"]), trusted_sha, source_sha, graphql_sha)
         validate_public_hostile_control(
-            github.public_run(hostile["run_id"]),
-            github.public_job(hostile["job_id"]),
+            public_github.run(hostile["run_id"]),
+            public_github.job(hostile["job_id"]),
             run["id"],
             run["run_attempt"],
             hostile["run_id"],
@@ -662,8 +770,10 @@ def wait_for_relay_assignment(
         )
         job = github.job(job_id)
         if job.get("runner_id") == runner_id:
-            validate_job_assignment(job, runner_id, runner_name, repository_scoped=True)
-            return job
+            repository_runner = validate_relay_job_assignment(
+                job, runner_id, runner_name, github.runners()
+            )
+            return job, repository_runner
         if job.get("status") == "completed":
             raise ControllerError(f"Relay job {job_id} completed without the expected runner")
         time.sleep(2)
@@ -820,7 +930,7 @@ def reconcile(github: GitHub, log_root: pathlib.Path) -> None:
 
 
 def run_guest(
-    github: GitHub,
+    github: GitHub | RelayGitHub,
     run: dict,
     run_id: int,
     sequence: int,
@@ -830,9 +940,12 @@ def run_guest(
     timeout: int,
     denial: dict | None = None,
     relay: dict | None = None,
+    public_github: PublicGitHub | None = None,
 ) -> dict:
     if denial is not None and relay is not None:
         raise ControllerError("Public denial mode and private relay mode cannot be combined")
+    if relay is not None and public_github is None:
+        raise ControllerError("Private relay mode requires its separate public client")
     runner_name = f"phpnomad-jit-{run_id}-{sequence}"
     if not RUNNER_NAME.fullmatch(runner_name):
         raise ControllerError("Generated runner name failed its own contract")
@@ -880,6 +993,9 @@ def run_guest(
     runner_process: subprocess.Popen | None = None
     jit_request_started = False
     jit_response_received = False
+    assignment_job: dict | None = None
+    repository_runner: dict | None = None
+    finished_job: dict | None = None
 
     try:
         jit_request_started = True
@@ -888,6 +1004,7 @@ def run_guest(
         else:
             encoded_config = guarded_relay_jit_config(
                 github,
+                public_github,
                 run,
                 trusted_sha,
                 relay["source_sha"],
@@ -922,10 +1039,13 @@ def run_guest(
             if denial is None:
                 validate_runner_labels(runner, labels)
                 if relay is None:
-                    wait_for_job_assignment(github, job["id"], runner_id, runner_name)
+                    assignment_job = wait_for_job_assignment(
+                        github, job["id"], runner_id, runner_name
+                    )
                 else:
-                    wait_for_relay_assignment(
+                    assignment_job, repository_runner = wait_for_relay_assignment(
                         github,
+                        public_github,
                         run,
                         job["id"],
                         runner_id,
@@ -943,15 +1063,16 @@ def run_guest(
                 if exit_code != 0:
                     raise ControllerError(f"Runner process in {guest_name} exited {exit_code}")
                 finished_job = github.job(job["id"])
-                validate_job_assignment(
-                    finished_job, runner_id, runner_name, repository_scoped=relay is not None
-                )
+                if relay is None:
+                    validate_job_assignment(finished_job, runner_id, runner_name)
+                else:
+                    validate_job_identity(finished_job, runner_id, runner_name)
                 if finished_job.get("conclusion") != "success":
                     raise ControllerError(f"Job {job['name']} concluded {finished_job.get('conclusion')}")
                 if relay is not None:
                     validate_public_hostile_control(
-                        github.public_run(relay["hostile"]["run_id"]),
-                        github.public_job(relay["hostile"]["job_id"]),
+                        public_github.run(relay["hostile"]["run_id"]),
+                        public_github.job(relay["hostile"]["job_id"]),
                         run_id,
                         run_attempt,
                         relay["hostile"]["run_id"],
@@ -1014,15 +1135,26 @@ def run_guest(
         raise ControllerError(f"Cleanup failed for {guest_name}: {cleanup_errors}")
     if work_error is not None:
         raise work_error
+    if relay is not None and repository_runner is None:
+        raise ControllerError("Relay scope evidence was not preserved from the repository runner set")
+    evidence_job = finished_job or assignment_job or observed_job
+    group_readback = observed_runner_group(evidence_job)
     record = {
         "guest": guest_name, "job_id": observed_job["id"], "job_name": observed_job["name"],
-        "runner_group_id": 0 if relay is not None else RUNNER_GROUP_ID,
+        "runner_group_id": group_readback["runner_group_id"],
+        "runner_group_name": group_readback["runner_group_name"],
         "runner_id": runner_id, "runner_name": runner_name,
         "started_at": started, "finished_at": time.time(), "guest_destroyed": True,
         "registration_removed": True,
     }
     if relay is not None:
         record["runner_scope"] = RELAY_REPOSITORY
+        record["runner_scope_evidence"] = {
+            "jit_endpoint": f"repos/{RELAY_REPOSITORY}/actions/runners/generate-jitconfig",
+            "repository_id": RELAY_REPOSITORY_ID,
+            "repository_runner_id": repository_runner["id"],
+            "repository_runner_name": repository_runner["name"],
+        }
     if denial is not None:
         record["hostile_unassigned_for_seconds"] = ASSIGNMENT_OBSERVATION_SECONDS
     return record
@@ -1032,7 +1164,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--trusted-workflow-sha", required=True)
-    parser.add_argument("--token-file", required=True, type=pathlib.Path)
+    parser.add_argument("--token-file", type=pathlib.Path)
+    parser.add_argument("--relay-token-file", type=pathlib.Path)
+    parser.add_argument("--relay-credential-evidence", type=pathlib.Path)
+    parser.add_argument("--public-token-file", type=pathlib.Path)
+    parser.add_argument("--public-credential-evidence", type=pathlib.Path)
     parser.add_argument("--log-root", required=True, type=pathlib.Path)
     parser.add_argument("--runner-timeout", type=int, default=2400)
     parser.add_argument("--denial-hostile-run-id", type=int)
@@ -1085,8 +1221,35 @@ def relay_request(args: argparse.Namespace) -> dict | None:
     }
 
 
+def credential_request(args: argparse.Namespace, relay: dict | None) -> dict | None:
+    relay_values = (
+        args.relay_token_file,
+        args.relay_credential_evidence,
+        args.public_token_file,
+        args.public_credential_evidence,
+    )
+    if relay is None:
+        if args.token_file is None:
+            raise ControllerError("Organization runner mode requires --token-file")
+        if any(value is not None for value in relay_values):
+            raise ControllerError("Private credential options require --relay")
+        return None
+    if args.token_file is not None:
+        raise ControllerError("Private relay mode rejects the shared --token-file authority")
+    if not all(value is not None for value in relay_values):
+        raise ControllerError(
+            "Private relay mode requires distinct relay and public token and evidence files"
+        )
+    return {
+        "relay_token_file": args.relay_token_file,
+        "relay_evidence_file": args.relay_credential_evidence,
+        "public_token_file": args.public_token_file,
+        "public_evidence_file": args.public_credential_evidence,
+    }
+
+
 def publish_relay_status(
-    github: RelayGitHub, relay: dict, job: dict, record: dict, status_path: pathlib.Path
+    github: PublicGitHub, relay: dict, job: dict, record: dict, status_path: pathlib.Path
 ) -> dict | None:
     context = STATUS_CONTEXTS.get(job["name"])
     if context is None:
@@ -1142,22 +1305,233 @@ def read_token(path: pathlib.Path) -> str:
     return token
 
 
+def secure_file_readback(path: pathlib.Path, label: str) -> tuple[str, dict]:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ControllerError(f"{label} path is not a regular file")
+    if metadata.st_uid != os.getuid():
+        raise ControllerError(f"{label} is not owned by the controller user")
+    mode = stat.S_IMODE(metadata.st_mode)
+    if mode != 0o600:
+        raise ControllerError(f"{label} must have exact mode 0600")
+    content = path.read_text(encoding="utf-8")
+    if not content.strip():
+        raise ControllerError(f"{label} is empty")
+    return content, {
+        "path": str(path),
+        "mode": "0600",
+        "owner_uid": metadata.st_uid,
+        "regular_file": True,
+    }
+
+
+def contains_credential_secret(value) -> bool:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key).lower() in {"authorization", "encoded_jit_config", "token"}:
+                return True
+            if contains_credential_secret(child):
+                return True
+    elif isinstance(value, list):
+        return any(contains_credential_secret(child) for child in value)
+    return False
+
+
+def parse_credential_expiry(value: str) -> datetime:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ControllerError("Credential expiry must be an exact UTC timestamp ending in Z")
+    try:
+        expiry = datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+    except ValueError as error:
+        raise ControllerError("Credential expiry is not a valid timestamp") from error
+    if expiry.tzinfo is None:
+        raise ControllerError("Credential expiry has no timezone")
+    return expiry.astimezone(timezone.utc)
+
+
+def load_credential(
+    role: str,
+    token_path: pathlib.Path,
+    evidence_path: pathlib.Path,
+    repository: str,
+    repository_id: int,
+    permissions: dict,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    token_text, token_file = secure_file_readback(token_path, f"{role} token file")
+    evidence_text, evidence_file = secure_file_readback(
+        evidence_path, f"{role} credential evidence file"
+    )
+    try:
+        evidence = json.loads(evidence_text)
+    except json.JSONDecodeError as error:
+        raise ControllerError(f"{role} credential evidence is not valid JSON") from error
+    if contains_credential_secret(evidence):
+        raise ControllerError(f"{role} credential evidence contains a secret field")
+    if evidence.get("credential_type") != CREDENTIAL_TYPE:
+        raise ControllerError(f"{role} credential is not a GitHub App installation token")
+    creation = evidence.get("creation_response")
+    if not isinstance(creation, dict):
+        raise ControllerError(f"{role} credential has no sanitized creation response")
+    repositories = creation.get("repositories")
+    if not isinstance(repositories, list) or [
+        (item.get("id"), item.get("full_name")) for item in repositories
+    ] != [(repository_id, repository)]:
+        raise ControllerError(f"{role} credential is not scoped to only {repository}")
+    if creation.get("permissions") != permissions:
+        raise ControllerError(f"{role} credential permissions are not exact")
+    if evidence.get("revocation") != CREDENTIAL_REVOCATION:
+        raise ControllerError(f"{role} credential has no exact revocation contract")
+    expires_at = creation.get("expires_at")
+    expiry = parse_credential_expiry(expires_at)
+    current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    remaining = expiry - current
+    if remaining < MIN_CREDENTIAL_LIFETIME or remaining > MAX_CREDENTIAL_LIFETIME:
+        raise ControllerError(
+            f"{role} credential expiry is outside the 45-to-65-minute temporary window"
+        )
+    return {
+        "role": role,
+        "token": token_text.strip(),
+        "token_path": token_path,
+        "evidence_path": evidence_path,
+        "repository": repository,
+        "repository_id": repository_id,
+        "permissions": permissions,
+        "expires_at": expires_at,
+        "token_file": token_file,
+        "evidence_file": evidence_file,
+        "revocation": CREDENTIAL_REVOCATION,
+    }
+
+
+def validate_credential_repository_readback(
+    role: str, repositories: list[dict], expected_repository: str, expected_id: int
+) -> list[dict]:
+    observed = [
+        {"id": repository.get("id"), "full_name": repository.get("full_name")}
+        for repository in repositories
+    ]
+    if observed != [{"id": expected_id, "full_name": expected_repository}]:
+        raise ControllerError(
+            f"{role} credential live repository readback is not only {expected_repository}"
+        )
+    return observed
+
+
+def prepare_relay_credentials(
+    request: dict, log_root: pathlib.Path, *, now: datetime | None = None
+) -> dict:
+    relay_credential = load_credential(
+        "relay",
+        request["relay_token_file"],
+        request["relay_evidence_file"],
+        RELAY_REPOSITORY,
+        RELAY_REPOSITORY_ID,
+        RELAY_CREDENTIAL_PERMISSIONS,
+        now=now,
+    )
+    public_credential = load_credential(
+        "public",
+        request["public_token_file"],
+        request["public_evidence_file"],
+        REPOSITORY,
+        REPOSITORY_ID,
+        PUBLIC_CREDENTIAL_PERMISSIONS,
+        now=now,
+    )
+    if os.path.samefile(relay_credential["token_path"], public_credential["token_path"]):
+        raise ControllerError("Relay and public credentials reuse one token file")
+    if os.path.samefile(relay_credential["evidence_path"], public_credential["evidence_path"]):
+        raise ControllerError("Relay and public credentials reuse one evidence file")
+    if relay_credential["token"] == public_credential["token"]:
+        raise ControllerError("Relay and public credentials reuse one token value")
+    relay_github = RelayGitHub(relay_credential["token"])
+    public_github = PublicGitHub(public_credential["token"])
+    for credential, github in (
+        (relay_credential, relay_github),
+        (public_credential, public_github),
+    ):
+        live_repositories = validate_credential_repository_readback(
+            credential["role"],
+            github.installation_repositories(),
+            credential["repository"],
+            credential["repository_id"],
+        )
+        append_summary(
+            log_root / "credentials.jsonl",
+            {
+                "phase": "preflight",
+                "role": credential["role"],
+                "credential_type": CREDENTIAL_TYPE,
+                "repository_readback": live_repositories,
+                "permissions": credential["permissions"],
+                "expires_at": credential["expires_at"],
+                "token_file": credential["token_file"],
+                "evidence_file": credential["evidence_file"],
+                "revocation": credential["revocation"],
+            },
+        )
+    return {
+        "relay": relay_credential,
+        "public": public_credential,
+        "relay_github": relay_github,
+        "public_github": public_github,
+    }
+
+
+def revoke_relay_credentials(state: dict, log_root: pathlib.Path) -> None:
+    errors: list[str] = []
+    for role in ("public", "relay"):
+        credential = state[role]
+        github = state[f"{role}_github"]
+        try:
+            readback = github.revoke_and_verify()
+            credential["token"] = ""
+            github.token = ""
+            credential["token_path"].unlink()
+            if credential["token_path"].exists():
+                raise ControllerError(f"{role} token file survived cleanup")
+            append_summary(
+                log_root / "credentials.jsonl",
+                {
+                    "phase": "revoked",
+                    "role": role,
+                    "repository": credential["repository"],
+                    "permissions": credential["permissions"],
+                    "expires_at": credential["expires_at"],
+                    "revocation": readback,
+                    "token_file_absent": True,
+                },
+            )
+        except Exception as error:
+            errors.append(f"{role}: {error}")
+    if errors:
+        raise ControllerError(f"Credential revocation or cleanup failed: {errors}")
+
+
 def main() -> int:
     args = parse_args()
     denial = denial_request(args)
     relay = relay_request(args)
+    credential_files = credential_request(args, relay)
     if denial is not None and relay is not None:
         raise ControllerError("Public denial mode and private relay mode cannot be combined")
     lock = acquire_lock()
+    credential_state: dict | None = None
     try:
         validate_sha(args.trusted_workflow_sha, "Trusted workflow SHA")
-        token = read_token(args.token_file)
-        github = RelayGitHub(token) if relay is not None else GitHub(token)
         if relay is None:
+            github = GitHub(read_token(args.token_file))
+            public_github = None
             validate_runner_group(
                 github.runner_group(), github.selected_repositories(), args.trusted_workflow_sha
             )
         else:
+            credential_state = prepare_relay_credentials(credential_files, args.log_root)
+            github = credential_state["relay_github"]
+            public_github = credential_state["public_github"]
             validate_relay_repository(github.repository())
             validate_relay_workflow(github.workflow())
         reconcile(github, args.log_root)
@@ -1207,11 +1581,16 @@ def main() -> int:
                 args.log_root,
                 args.runner_timeout,
                 relay=relay,
+                public_github=public_github,
             )
             append_summary(summary_path, record)
             if relay is not None:
                 publish_relay_status(
-                    github, relay, current_job, record, args.log_root / "statuses.jsonl"
+                    public_github,
+                    relay,
+                    current_job,
+                    record,
+                    args.log_root / "statuses.jsonl",
                 )
             print(json.dumps(record, sort_keys=True), flush=True)
         final_jobs = github.jobs(args.run_id)
@@ -1222,6 +1601,7 @@ def main() -> int:
         if relay is not None:
             validate_relay_control(
                 github,
+                public_github,
                 github.run(args.run_id),
                 args.trusted_workflow_sha,
                 relay["source_sha"],
@@ -1230,8 +1610,12 @@ def main() -> int:
             )
         return 0
     finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        lock.close()
+        try:
+            if credential_state is not None:
+                revoke_relay_credentials(credential_state, args.log_root)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
 
 
 if __name__ == "__main__":

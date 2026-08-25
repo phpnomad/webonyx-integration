@@ -14,12 +14,49 @@ also applies LXD port isolation plus IP and MAC filtering. The guest has
 no host mount, Docker socket, shared namespace, SSH agent, or management
 credential. Docker runs inside the guest.
 
-The controller rejects a symlink, another owner's file, or any token file with
-group or other permissions. For the relay proof, the host token must have only
-the access needed to administer self-hosted runners in the private relay, read
-the two proof workflows, and create commit statuses in
-`phpnomad/webonyx-integration`. The token is never copied into a guest or job.
-Keep it on the host and remove it after the proof.
+The relay proof uses two temporary GitHub App installation tokens. Do not use a
+shared personal access token:
+
+- the relay token is scoped only to `phpnomad/jit-relay` (repository ID
+  `1346438262`) with Actions read, Administration write, and Metadata read;
+- the public token is scoped only to `phpnomad/webonyx-integration`
+  (repository ID `1172035794`) with Actions read, Commit statuses write, and
+  Metadata read.
+
+The controller rejects a symlink, another owner's credential file, any mode
+other than `0600`, reused token or evidence files, reused token values, an
+extra repository, an extra or missing permission, and a token with less than
+45 or more than 65 minutes of remaining life. Each token needs a separate
+mode-`0600` JSON evidence file containing the sanitized GitHub creation
+response and this exact revocation contract:
+
+```json
+{
+  "credential_type": "github_app_installation_token",
+  "creation_response": {
+    "repositories": [{"id": 1346438262, "full_name": "phpnomad/jit-relay"}],
+    "permissions": {"actions": "read", "administration": "write", "metadata": "read"},
+    "expires_at": "EXACT_UTC_EXPIRY_ENDING_IN_Z"
+  },
+  "revocation": {
+    "method": "DELETE",
+    "path": "/installation/token",
+    "verification_path": "/installation/repositories",
+    "expected_status": 401
+  }
+}
+```
+
+Use the public repository and permission values above in the public evidence
+file. Never put a token, Authorization header, or encoded JIT configuration in
+either evidence file. Before any run read or JIT request, each client reads
+back its installation repository set and requires its one exact repository.
+The relay client has no public status method; the public client has no JIT or
+runner-administration method. Neither token is copied into a guest or job.
+Final cleanup revokes both tokens independently, requires HTTP 204, requires a
+subsequent repository probe to return HTTP 401, removes both token files, and
+records the exact repository, permissions, expiry, file modes, and revocation
+readbacks without preserving either secret.
 
 ## Private relay proof
 
@@ -49,19 +86,29 @@ python3 controller.py \
   --public-hostile-run-id HOSTILE_RUN_ID \
   --public-hostile-job-id HOSTILE_JOB_ID \
   --public-hostile-job-label TRUSTED_JOB_LABEL \
-  --token-file TOKEN_FILE \
+  --relay-token-file RELAY_TOKEN_FILE \
+  --relay-credential-evidence RELAY_EVIDENCE_JSON \
+  --public-token-file PUBLIC_TOKEN_FILE \
+  --public-credential-evidence PUBLIC_EVIDENCE_JSON \
   --log-root LOG_DIRECTORY
 ```
 
 The controller uses only the relay repository's JIT, runner-list, and runner
-deletion endpoints. It requires the relay job to name the exact runner and to
-have no organization runner-group assignment. While it waits for the relay
-assignment, and again after the job finishes, it proves the matching-label
-public job remains queued and has no runner or group assignment. Each of the
-ten jobs gets a distinct run-, attempt-, and job-scoped runner in a fresh
-guest. A status is created for each of the eight matrix results only after the
-guest and registration cleanup succeeds. The status targets the exact source
-commit and links the private relay job as evidence.
+deletion endpoints. Repository scope is proved by three facts together: the
+JIT request went to the exact private repository endpoint, the relay job names
+the exact runner ID and name, and that exact runner is present in the relay
+repository's runner set during assignment. GitHub can still report
+`runner_group_id: 1` and `runner_group_name: "Default"` for a successful
+repository-scoped job; the controller preserves those actual fields as
+observations and never treats their absence or value as scope evidence. While
+it waits for the relay assignment, and again after the job finishes, it proves
+the matching-label public job remains queued and has no runner or group
+assignment. Each of the ten jobs gets a distinct run-, attempt-, and job-scoped
+runner in a fresh guest. A status is created for each of the eight matrix
+results only after the guest and registration cleanup succeeds. The status
+targets the exact source commit and links the private relay job as evidence.
+That link is intentionally private: an unauthenticated reader receives HTTP
+404, while trusted maintainers can inspect the exact job.
 
 The Default organization runner group is deliberately closed. It must continue
 to disallow public repositories, contain no selected repository or workflow,
