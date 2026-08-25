@@ -1,17 +1,56 @@
-name: CI
+name: PHPUnit
 
-on: [ push ]
+on: [push, pull_request, workflow_dispatch]
 
 jobs:
-  build-test:
-    runs-on: ubuntu-latest
+  phpunit:
+    name: PHP ${{ matrix.php }} / ${{ matrix.dependencies }} dependencies
+    runs-on: [self-hosted, Linux, X64, uat, homelab]
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3']
+        dependencies: [current, lowest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: webonyx-integration
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+        with:
+          path: webonyx-integration
 
-      - uses: php-actions/composer@v6
+      - uses: actions/checkout@v4
+        with:
+          repository: phpnomad/graphql
+          path: graphql
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Install current dependencies
+        if: matrix.dependencies == 'current'
+        run: composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Install lowest secure dependencies
+        if: matrix.dependencies == 'lowest'
+        run: composer update --prefer-dist --no-interaction --no-progress --prefer-lowest --prefer-stable --with-all-dependencies
+
+      - name: Print installed versions
+        run: |
+          php --version
+          composer show --direct --no-ansi
+          vendor/bin/phpunit --version
+          vendor/bin/phpstan --version
+
+      - name: Validate the dependency resolution
+        run: |
+          composer validate --strict
+          composer check-platform-reqs
+          composer audit --locked
 
       - name: PHPUnit Tests
-        uses: php-actions/phpunit@v3
-        with:
-          configuration: phpunit.xml
+        run: vendor/bin/phpunit --configuration=phpunit.xml --testdox

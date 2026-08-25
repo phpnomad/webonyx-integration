@@ -27,9 +27,11 @@
   },
   "require-dev": {
     "phpunit/phpunit": "^9.6",
-    "mockery/mockery": "^1.5"
+    "mockery/mockery": "^1.5",
+    "phpstan/phpstan": "^2.2"
   },
   "scripts": {
-    "test:unit": "phpunit --testdox"
+    "test:unit": "phpunit --testdox",
+    "test:static": "phpstan analyse --configuration=phpstan.neon --no-progress"
   }
 }
