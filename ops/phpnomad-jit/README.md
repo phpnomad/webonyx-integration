@@ -45,3 +45,28 @@ fixed host lock shared with the provisioner rejects concurrent host changes or
 a second controller. It runs ten fresh guests: eight package checks and two
 hostile test contracts. Each guest uses two CPUs and 4 GiB of memory, so the
 initial maximum parallel count remains one.
+
+After the matching trusted job has completed, run the denial-only control with
+the queued hostile run and job. The hostile workflow must be workflow ID
+`241185940` at the same trusted tag and commit, with the same manual event,
+actor, and triggering actor. Its job must request the same eight labels as the
+completed trusted job.
+
+```bash
+python3 controller.py \
+  --run-id TRUSTED_RUN_ID \
+  --trusted-workflow-sha FULL_SHA \
+  --token-file TOKEN_FILE \
+  --log-root LOG_DIRECTORY \
+  --denial-hostile-run-id HOSTILE_RUN_ID \
+  --denial-hostile-job-id HOSTILE_JOB_ID \
+  --denial-job-label TRUSTED_JOB_LABEL
+```
+
+This mode refuses to start while any trusted job with those labels remains
+queued. It creates one disposable runner with the same labels, requires the
+runner to stay online and idle, and keeps the hostile job unassigned for the
+full ten-minute window. Any runner or group assignment, listener exit, busy
+runner, or changed registration fails the proof. The controller then stops the
+listener and runs the same diagnostic, guest, and registration cleanup used by
+trusted jobs. The denial mode always exits after this one observation.

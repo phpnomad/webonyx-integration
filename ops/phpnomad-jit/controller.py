@@ -23,6 +23,9 @@ ORGANIZATION = "phpnomad"
 RUNNER_GROUP_ID = 1
 WORKFLOW_PATH = ".github/workflows/phpunit.yml"
 WORKFLOW_ID = 241185941
+HOSTILE_WORKFLOW_PATH = ".github/workflows/phpstan.yml"
+HOSTILE_WORKFLOW_ID = 241185940
+HOSTILE_JOB_NAME = "Unselected matching-label claim"
 TRUSTED_PROOF_REF = "refs/tags/phpnomad-jit-proof-2339-identity-v1"
 EXPECTED_ACTOR = "alexstandiford"
 ASSIGNMENT_OBSERVATION_SECONDS = 600
@@ -127,11 +130,11 @@ def run_command(
     )
 
 
-def validate_run(run: dict, trusted_workflow_sha: str) -> None:
-    if run.get("path") != WORKFLOW_PATH:
-        raise ControllerError(f"Run path is {run.get('path')!r}, expected {WORKFLOW_PATH!r}")
-    if run.get("workflow_id") != WORKFLOW_ID:
-        raise ControllerError(f"Run workflow ID is {run.get('workflow_id')!r}, expected {WORKFLOW_ID}")
+def validate_proof_run(run: dict, trusted_workflow_sha: str, workflow_path: str, workflow_id: int) -> None:
+    if run.get("path") != workflow_path:
+        raise ControllerError(f"Run path is {run.get('path')!r}, expected {workflow_path!r}")
+    if run.get("workflow_id") != workflow_id:
+        raise ControllerError(f"Run workflow ID is {run.get('workflow_id')!r}, expected {workflow_id}")
     if run.get("head_sha") != trusted_workflow_sha:
         raise ControllerError("Run head does not match the trusted workflow commit")
     if run.get("head_branch") != TRUSTED_PROOF_REF.removeprefix("refs/tags/"):
@@ -142,6 +145,14 @@ def validate_run(run: dict, trusted_workflow_sha: str) -> None:
         raise ControllerError(f"Run actor is not the expected operator {EXPECTED_ACTOR!r}")
     if (run.get("triggering_actor") or {}).get("login") != EXPECTED_ACTOR:
         raise ControllerError(f"Run triggering actor is not the expected operator {EXPECTED_ACTOR!r}")
+
+
+def validate_run(run: dict, trusted_workflow_sha: str) -> None:
+    validate_proof_run(run, trusted_workflow_sha, WORKFLOW_PATH, WORKFLOW_ID)
+
+
+def validate_hostile_run(run: dict, trusted_workflow_sha: str) -> None:
+    validate_proof_run(run, trusted_workflow_sha, HOSTILE_WORKFLOW_PATH, HOSTILE_WORKFLOW_ID)
 
 
 def validate_runner_group(group: dict, repositories: list[dict], trusted_sha: str) -> None:
@@ -169,6 +180,47 @@ def validate_jobs(jobs: list[dict], expected_attempt: int) -> None:
     job_ids = [job.get("id") for job in jobs]
     if any(not isinstance(job_id, int) for job_id in job_ids) or len(job_ids) != len(set(job_ids)):
         raise ControllerError("Trusted jobs do not have ten distinct numeric IDs")
+
+
+def expected_job_labels(run_id: int, job_label: str) -> list[str]:
+    return RUNNER_LABELS + [f"phpnomad-run-{run_id}", job_label]
+
+
+def validate_denial_control(
+    trusted_jobs: list[dict],
+    hostile_run: dict,
+    hostile_job: dict,
+    trusted_run_id: int,
+    trusted_sha: str,
+    job_label: str,
+) -> tuple[dict, list[str]]:
+    matching_names = [name for name, label in EXPECTED_JOBS.items() if label == job_label]
+    if len(matching_names) != 1:
+        raise ControllerError(f"Denial control job label {job_label!r} is not an exact trusted job label")
+    trusted_job = next(job for job in trusted_jobs if job["name"] == matching_names[0])
+    labels = expected_job_labels(trusted_run_id, job_label)
+    if trusted_job.get("status") != "completed" or trusted_job.get("conclusion") != "success":
+        raise ControllerError("The matching trusted job has not completed successfully")
+    if set(trusted_job.get("labels", [])) != set(labels):
+        raise ControllerError("The completed trusted job did not request the exact denial-control labels")
+    if any(job.get("status") == "queued" and set(job.get("labels", [])) == set(labels) for job in trusted_jobs):
+        raise ControllerError("A trusted job with the denial-control labels is still queued")
+
+    validate_hostile_run(hostile_run, trusted_sha)
+    if hostile_job.get("run_id") != hostile_run.get("id"):
+        raise ControllerError("The hostile job does not belong to the hostile proof run")
+    if hostile_job.get("name") != HOSTILE_JOB_NAME:
+        raise ControllerError("The hostile job name is not the exact proof control")
+    if hostile_job.get("status") != "queued" or hostile_job.get("conclusion") is not None:
+        raise ControllerError("The hostile proof job is not queued")
+    if any(
+        hostile_job.get(field) not in {None, 0, ""}
+        for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
+    ):
+        raise ControllerError("The hostile proof job already has a runner or group assignment")
+    if set(hostile_job.get("labels", [])) != set(labels):
+        raise ControllerError("The hostile proof job does not request the exact denial-control labels")
+    return trusted_job, labels
 
 
 def runner_record(github: GitHub, runner_name: str) -> dict | None:
@@ -214,6 +266,60 @@ def wait_for_job_assignment(github: GitHub, job_id: int, runner_id: int, runner_
     raise ControllerError(
         f"Job {job_id} did not claim runner {runner_id} within {ASSIGNMENT_OBSERVATION_SECONDS} seconds"
     )
+
+
+def validate_online_idle_runner(runner: dict | None, runner_id: int, runner_name: str, labels: list[str]) -> None:
+    if runner is None or runner.get("id") != runner_id or runner.get("name") != runner_name:
+        raise ControllerError("The denial-control runner registration changed during observation")
+    validate_runner_labels(runner, labels)
+    if runner.get("status") != "online" or runner.get("busy") is not False:
+        raise ControllerError("The denial-control runner is not online and idle")
+
+
+def validate_hostile_unassigned(job: dict, hostile_job_id: int) -> None:
+    if job.get("id") != hostile_job_id or job.get("status") != "queued" or job.get("conclusion") is not None:
+        raise ControllerError("The hostile proof job left its queued state")
+    if any(
+        job.get(field) not in {None, 0, ""}
+        for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
+    ):
+        raise ControllerError("The hostile proof job acquired a runner or group assignment")
+
+
+def observe_denied_assignment(
+    github: GitHub,
+    hostile_job_id: int,
+    runner_id: int,
+    runner_name: str,
+    labels: list[str],
+    runner_process: subprocess.Popen,
+) -> dict:
+    deadline = time.monotonic() + ASSIGNMENT_OBSERVATION_SECONDS
+    last_job: dict = {}
+    while time.monotonic() < deadline:
+        last_job = github.job(hostile_job_id)
+        validate_hostile_unassigned(last_job, hostile_job_id)
+        validate_online_idle_runner(runner_record(github, runner_name), runner_id, runner_name, labels)
+        if runner_process.poll() is not None:
+            raise ControllerError("The denial-control listener exited before the observation window ended")
+        time.sleep(2)
+    last_job = github.job(hostile_job_id)
+    validate_hostile_unassigned(last_job, hostile_job_id)
+    validate_online_idle_runner(runner_record(github, runner_name), runner_id, runner_name, labels)
+    if runner_process.poll() is not None:
+        raise ControllerError("The denial-control listener exited before the observation window ended")
+    return last_job
+
+
+def stop_runner_process(runner_process: subprocess.Popen) -> None:
+    if runner_process.poll() is not None:
+        return
+    runner_process.terminate()
+    try:
+        runner_process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        runner_process.kill()
+        runner_process.wait(timeout=15)
 
 
 def guarded_jit_config(
@@ -358,28 +464,49 @@ def run_guest(
     run: dict,
     run_id: int,
     sequence: int,
-    job: dict,
+    job: dict | None,
     trusted_sha: str,
     log_root: pathlib.Path,
     timeout: int,
+    denial: dict | None = None,
 ) -> dict:
     runner_name = f"phpnomad-jit-{run_id}-{sequence}"
     if not RUNNER_NAME.fullmatch(runner_name):
         raise ControllerError("Generated runner name failed its own contract")
-    if job.get("status") != "queued" or job.get("runner_id", 0) not in {0, None}:
-        raise ControllerError(f"Job {job.get('id')} is not an unclaimed queued job")
+    if denial is None:
+        if job is None or job.get("status") != "queued" or job.get("runner_id", 0) not in {0, None}:
+            raise ControllerError(f"Job {None if job is None else job.get('id')} is not an unclaimed queued job")
+        labels = expected_job_labels(run_id, EXPECTED_JOBS[job["name"]])
+        observed_job = job
+    else:
+        run_attempt = run.get("run_attempt")
+        if not isinstance(run_attempt, int):
+            raise ControllerError("Trusted run has no numeric run attempt")
+        trusted_jobs = github.jobs(run_id)
+        validate_jobs(trusted_jobs, run_attempt)
+        hostile_run = github.run(denial["run_id"])
+        hostile_job = github.job(denial["job_id"])
+        job, labels = validate_denial_control(
+            trusted_jobs,
+            hostile_run,
+            hostile_job,
+            run_id,
+            trusted_sha,
+            denial["job_label"],
+        )
+        observed_job = hostile_job
     guest_name = runner_name
     guest_logs = log_root / guest_name
     if guest_logs.exists():
         guest_logs = log_root / f"{guest_name}-retry-{int(time.time())}"
     guest_logs.mkdir(parents=True, exist_ok=False)
-    labels = RUNNER_LABELS + [f"phpnomad-run-{run_id}", EXPECTED_JOBS[job["name"]]]
     encoded_config = guarded_jit_config(github, run, trusted_sha, runner_name, labels)
     runner_id = None
     started = time.time()
     diagnostics_pulled = False
     work_error: BaseException | None = None
     cleanup_errors: list[str] = []
+    runner_process: subprocess.Popen | None = None
 
     try:
         run_command(
@@ -404,28 +531,40 @@ def run_guest(
             if runner is None:
                 raise ControllerError(f"Runner {runner_name} did not register")
             runner_id = runner["id"]
-            validate_runner_labels(runner, labels)
-            wait_for_job_assignment(github, job["id"], runner_id, runner_name)
-            try:
-                exit_code = runner_process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                runner_process.terminate()
+            if denial is None:
+                validate_runner_labels(runner, labels)
+                wait_for_job_assignment(github, job["id"], runner_id, runner_name)
                 try:
-                    runner_process.wait(timeout=15)
+                    exit_code = runner_process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    runner_process.kill()
-                    runner_process.wait(timeout=15)
-                raise ControllerError(f"Guest {guest_name} exceeded its {timeout}-second timeout")
-            if exit_code != 0:
-                raise ControllerError(f"Runner process in {guest_name} exited {exit_code}")
-            finished_job = github.job(job["id"])
-            validate_job_assignment(finished_job, runner_id, runner_name)
-            if finished_job.get("conclusion") != "success":
-                raise ControllerError(f"Job {job['name']} concluded {finished_job.get('conclusion')}")
+                    stop_runner_process(runner_process)
+                    raise ControllerError(f"Guest {guest_name} exceeded its {timeout}-second timeout")
+                if exit_code != 0:
+                    raise ControllerError(f"Runner process in {guest_name} exited {exit_code}")
+                finished_job = github.job(job["id"])
+                validate_job_assignment(finished_job, runner_id, runner_name)
+                if finished_job.get("conclusion") != "success":
+                    raise ControllerError(f"Job {job['name']} concluded {finished_job.get('conclusion')}")
+            else:
+                validate_online_idle_runner(runner, runner_id, runner_name, labels)
+                observe_denied_assignment(
+                    github,
+                    observed_job["id"],
+                    runner_id,
+                    runner_name,
+                    labels,
+                    runner_process,
+                )
+                stop_runner_process(runner_process)
     except BaseException as error:
         work_error = error
     finally:
         encoded_config = ""
+        if runner_process is not None:
+            try:
+                stop_runner_process(runner_process)
+            except Exception as error:
+                cleanup_errors.append(f"listener: {error}")
         try:
             diagnostics_pulled = collect_diagnostics(guest_name, guest_logs)
         except Exception as error:
@@ -453,12 +592,15 @@ def run_guest(
         raise ControllerError(f"Cleanup failed for {guest_name}: {cleanup_errors}")
     if work_error is not None:
         raise work_error
-    return {
-        "guest": guest_name, "job_id": job["id"], "job_name": job["name"],
+    record = {
+        "guest": guest_name, "job_id": observed_job["id"], "job_name": observed_job["name"],
         "runner_group_id": RUNNER_GROUP_ID, "runner_id": runner_id, "runner_name": runner_name,
         "started_at": started, "finished_at": time.time(), "guest_destroyed": True,
         "registration_removed": True,
     }
+    if denial is not None:
+        record["hostile_unassigned_for_seconds"] = ASSIGNMENT_OBSERVATION_SECONDS
+    return record
 
 
 def parse_args() -> argparse.Namespace:
@@ -468,7 +610,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--token-file", required=True, type=pathlib.Path)
     parser.add_argument("--log-root", required=True, type=pathlib.Path)
     parser.add_argument("--runner-timeout", type=int, default=2400)
+    parser.add_argument("--denial-hostile-run-id", type=int)
+    parser.add_argument("--denial-hostile-job-id", type=int)
+    parser.add_argument("--denial-job-label", choices=sorted(EXPECTED_JOBS.values()))
     return parser.parse_args()
+
+
+def denial_request(args: argparse.Namespace) -> dict | None:
+    values = (args.denial_hostile_run_id, args.denial_hostile_job_id, args.denial_job_label)
+    if any(value is not None for value in values) and not all(value is not None for value in values):
+        raise ControllerError("Denial-only mode requires the hostile run ID, hostile job ID, and trusted job label")
+    if all(value is not None for value in values):
+        return {"run_id": values[0], "job_id": values[1], "job_label": values[2]}
+    return None
 
 
 def read_token(path: pathlib.Path) -> str:
@@ -487,6 +641,7 @@ def read_token(path: pathlib.Path) -> str:
 
 def main() -> int:
     args = parse_args()
+    denial = denial_request(args)
     lock = acquire_lock()
     try:
         if not re.fullmatch(r"[0-9a-f]{40}", args.trusted_workflow_sha):
@@ -509,6 +664,21 @@ def main() -> int:
             time.sleep(2)
         validate_jobs(jobs, run_attempt)
         summary_path = args.log_root / "runners.jsonl"
+        if denial is not None:
+            record = run_guest(
+                github,
+                run,
+                args.run_id,
+                len(EXPECTED_JOBS) + 1,
+                None,
+                args.trusted_workflow_sha,
+                args.log_root,
+                args.runner_timeout,
+                denial,
+            )
+            append_summary(summary_path, record)
+            print(json.dumps(record, sort_keys=True), flush=True)
+            return 0
         for sequence, job in enumerate(sorted(jobs, key=lambda item: item["name"]), start=1):
             record = run_guest(
                 github,

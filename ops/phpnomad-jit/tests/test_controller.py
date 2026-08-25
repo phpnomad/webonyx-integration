@@ -26,6 +26,48 @@ def exact_run():
     }
 
 
+def exact_hostile_run():
+    run = exact_run()
+    run.update(
+        {
+            "id": 12,
+            "path": controller.HOSTILE_WORKFLOW_PATH,
+            "workflow_id": controller.HOSTILE_WORKFLOW_ID,
+        }
+    )
+    return run
+
+
+def completed_jobs(run_id=7):
+    return [
+        {
+            "id": index,
+            "name": name,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "labels": controller.expected_job_labels(run_id, label),
+        }
+        for index, (name, label) in enumerate(controller.EXPECTED_JOBS.items(), start=1)
+    ]
+
+
+def exact_hostile_job(run_id=7):
+    label = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
+    return {
+        "id": 90,
+        "run_id": 12,
+        "name": controller.HOSTILE_JOB_NAME,
+        "status": "queued",
+        "conclusion": None,
+        "runner_id": 0,
+        "runner_name": "",
+        "runner_group_id": 0,
+        "runner_group_name": "",
+        "labels": controller.expected_job_labels(run_id, label),
+    }
+
+
 def exact_group():
     return {
         "visibility": "selected",
@@ -132,6 +174,53 @@ class ValidateRunTest(unittest.TestCase):
             controller.validate_run(run, SHA)
 
 
+class ValidateHostileRunTest(unittest.TestCase):
+    def test_accepts_the_exact_unselected_control_at_the_proof_identity(self):
+        controller.validate_hostile_run(exact_hostile_run(), SHA)
+
+    def test_rejects_another_hostile_workflow_path(self):
+        run = exact_hostile_run()
+        run["path"] = controller.WORKFLOW_PATH
+        with self.assertRaisesRegex(controller.ControllerError, "Run path"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_another_hostile_workflow_id(self):
+        run = exact_hostile_run()
+        run["workflow_id"] = controller.WORKFLOW_ID
+        with self.assertRaisesRegex(controller.ControllerError, "workflow ID"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_a_hostile_run_at_another_head(self):
+        run = exact_hostile_run()
+        run["head_sha"] = "b" * 40
+        with self.assertRaisesRegex(controller.ControllerError, "trusted workflow commit"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_a_hostile_run_from_another_ref(self):
+        run = exact_hostile_run()
+        run["head_branch"] = "public-contributor"
+        with self.assertRaisesRegex(controller.ControllerError, "expected tag"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_a_nonmanual_hostile_run(self):
+        run = exact_hostile_run()
+        run["event"] = "push"
+        with self.assertRaisesRegex(controller.ControllerError, "not trusted"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_a_hostile_run_from_another_actor(self):
+        run = exact_hostile_run()
+        run["actor"] = {"login": "public-contributor"}
+        with self.assertRaisesRegex(controller.ControllerError, "expected operator"):
+            controller.validate_hostile_run(run, SHA)
+
+    def test_rejects_a_hostile_run_triggered_by_another_actor(self):
+        run = exact_hostile_run()
+        run["triggering_actor"] = {"login": "public-contributor"}
+        with self.assertRaisesRegex(controller.ControllerError, "triggering actor"):
+            controller.validate_hostile_run(run, SHA)
+
+
 class GuardedJitConfigurationTest(unittest.TestCase):
     def github(self):
         github = mock.Mock(spec=controller.GitHub)
@@ -163,6 +252,9 @@ class GuardedJitConfigurationTest(unittest.TestCase):
     def test_wrong_workflow_id_stops_before_jit_configuration(self):
         self.assert_rejected_before_jit("workflow_id", controller.WORKFLOW_ID + 1)
 
+    def test_wrong_workflow_path_stops_before_jit_configuration(self):
+        self.assert_rejected_before_jit("path", controller.HOSTILE_WORKFLOW_PATH)
+
     def test_wrong_head_stops_before_jit_configuration(self):
         self.assert_rejected_before_jit("head_sha", "b" * 40)
 
@@ -191,6 +283,129 @@ class AssignmentObservationTest(unittest.TestCase):
                 controller.wait_for_job_assignment(github, 9, 4, "phpnomad-jit-2-1")
 
         github.job.assert_called_once_with(9)
+
+
+class DenialObservationTest(unittest.TestCase):
+    LABELS = controller.expected_job_labels(7, "phpnomad-job-missing-sibling-contract")
+    RUNNER_NAME = "phpnomad-jit-7-11"
+
+    def runner(self, **changes):
+        runner = {
+            "id": 44,
+            "name": self.RUNNER_NAME,
+            "status": "online",
+            "busy": False,
+            "labels": [{"name": label} for label in self.LABELS],
+        }
+        runner.update(changes)
+        return runner
+
+    def github(self, job=None, runner=None):
+        github = mock.Mock(spec=controller.GitHub)
+        github.job.return_value = exact_hostile_job() if job is None else job
+        github.runners.return_value = [self.runner() if runner is None else runner]
+        return github
+
+    def process(self, exit_code=None):
+        process = mock.Mock()
+        process.poll.return_value = exit_code
+        return process
+
+    def test_keeps_the_exact_runner_idle_and_hostile_job_unassigned_for_the_full_window(self):
+        github = self.github()
+        process = self.process()
+
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 609, 610]), mock.patch.object(
+            controller.time, "sleep"
+        ):
+            result = controller.observe_denied_assignment(
+                github, 90, 44, self.RUNNER_NAME, self.LABELS, process
+            )
+
+        self.assertEqual(result["id"], 90)
+        self.assertEqual(github.job.call_count, 2)
+        self.assertEqual(github.runners.call_count, 2)
+        self.assertEqual(process.poll.call_count, 2)
+
+    def test_rejects_every_hostile_runner_or_group_assignment(self):
+        for field, value in {
+            "runner_id": 44,
+            "runner_name": self.RUNNER_NAME,
+            "runner_group_id": 1,
+            "runner_group_name": "Default",
+        }.items():
+            with self.subTest(field=field):
+                job = exact_hostile_job()
+                job[field] = value
+                with self.assertRaisesRegex(controller.ControllerError, "acquired a runner"):
+                    controller.validate_hostile_unassigned(job, 90)
+
+    def test_rejects_a_hostile_job_that_leaves_the_queue(self):
+        job = exact_hostile_job()
+        job["status"] = "completed"
+        with self.assertRaisesRegex(controller.ControllerError, "left its queued state"):
+            controller.validate_hostile_unassigned(job, 90)
+
+    def test_rejects_a_hostile_job_with_a_conclusion_during_observation(self):
+        job = exact_hostile_job()
+        job["conclusion"] = "failure"
+        with self.assertRaisesRegex(controller.ControllerError, "left its queued state"):
+            controller.validate_hostile_unassigned(job, 90)
+
+    def test_rejects_another_hostile_job(self):
+        job = exact_hostile_job()
+        job["id"] = 91
+        with self.assertRaisesRegex(controller.ControllerError, "left its queued state"):
+            controller.validate_hostile_unassigned(job, 90)
+
+    def test_rejects_a_runner_that_is_not_online(self):
+        with self.assertRaisesRegex(controller.ControllerError, "not online and idle"):
+            controller.validate_online_idle_runner(
+                self.runner(status="offline"), 44, self.RUNNER_NAME, self.LABELS
+            )
+
+    def test_rejects_a_runner_that_becomes_busy(self):
+        with self.assertRaisesRegex(controller.ControllerError, "not online and idle"):
+            controller.validate_online_idle_runner(self.runner(busy=True), 44, self.RUNNER_NAME, self.LABELS)
+
+    def test_rejects_a_changed_runner_registration(self):
+        with self.assertRaisesRegex(controller.ControllerError, "registration changed"):
+            controller.validate_online_idle_runner(self.runner(id=45), 44, self.RUNNER_NAME, self.LABELS)
+
+    def test_rejects_a_missing_runner_registration(self):
+        with self.assertRaisesRegex(controller.ControllerError, "registration changed"):
+            controller.validate_online_idle_runner(None, 44, self.RUNNER_NAME, self.LABELS)
+
+    def test_rejects_another_runner_name(self):
+        with self.assertRaisesRegex(controller.ControllerError, "registration changed"):
+            controller.validate_online_idle_runner(
+                self.runner(name="phpnomad-jit-7-12"), 44, self.RUNNER_NAME, self.LABELS
+            )
+
+    def test_rejects_denial_runner_label_drift(self):
+        with self.assertRaisesRegex(controller.ControllerError, "labels differ"):
+            controller.validate_online_idle_runner(
+                self.runner(labels=[{"name": "self-hosted"}]), 44, self.RUNNER_NAME, self.LABELS
+            )
+
+    def test_rejects_listener_exit_before_the_window_ends(self):
+        github = self.github()
+        process = self.process(exit_code=0)
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 609, 610]):
+            with self.assertRaisesRegex(controller.ControllerError, "listener exited"):
+                controller.observe_denied_assignment(
+                    github, 90, 44, self.RUNNER_NAME, self.LABELS, process
+                )
+
+    def test_rejects_assignment_during_the_window(self):
+        job = exact_hostile_job()
+        job["runner_id"] = 44
+        github = self.github(job=job)
+        with mock.patch.object(controller.time, "monotonic", side_effect=[10, 609]):
+            with self.assertRaisesRegex(controller.ControllerError, "acquired a runner"):
+                controller.observe_denied_assignment(
+                    github, 90, 44, self.RUNNER_NAME, self.LABELS, self.process()
+                )
 
 
 class ValidateRunnerGroupTest(unittest.TestCase):
@@ -239,6 +454,139 @@ class ValidateJobsTest(unittest.TestCase):
         jobs[-1]["run_attempt"] = 2
         with self.assertRaisesRegex(controller.ControllerError, "stale or unexpected"):
             controller.validate_jobs(jobs, 1)
+
+
+class DenialRequestTest(unittest.TestCase):
+    def args(self, run_id=None, job_id=None, label=None):
+        return type(
+            "Args",
+            (),
+            {
+                "denial_hostile_run_id": run_id,
+                "denial_hostile_job_id": job_id,
+                "denial_job_label": label,
+            },
+        )()
+
+    def test_regular_mode_has_no_denial_request(self):
+        self.assertIsNone(controller.denial_request(self.args()))
+
+    def test_accepts_only_the_complete_denial_request(self):
+        request = controller.denial_request(self.args(12, 90, "phpnomad-job-missing-sibling-contract"))
+        self.assertEqual(
+            request,
+            {"run_id": 12, "job_id": 90, "job_label": "phpnomad-job-missing-sibling-contract"},
+        )
+
+    def test_rejects_a_partial_denial_request(self):
+        with self.assertRaisesRegex(controller.ControllerError, "requires the hostile run ID"):
+            controller.denial_request(self.args(12, 90))
+
+
+class ValidateDenialControlTest(unittest.TestCase):
+    LABEL = controller.EXPECTED_JOBS["Missing sibling fails, then clean checkout passes"]
+
+    def validate(self, jobs=None, hostile_run=None, hostile_job=None, label=None):
+        return controller.validate_denial_control(
+            completed_jobs() if jobs is None else jobs,
+            exact_hostile_run() if hostile_run is None else hostile_run,
+            exact_hostile_job() if hostile_job is None else hostile_job,
+            7,
+            SHA,
+            self.LABEL if label is None else label,
+        )
+
+    def target(self, jobs):
+        return next(job for job in jobs if controller.EXPECTED_JOBS[job["name"]] == self.LABEL)
+
+    def test_accepts_a_completed_trusted_job_and_exact_queued_hostile_job(self):
+        trusted_job, labels = self.validate()
+        self.assertEqual(trusted_job["conclusion"], "success")
+        self.assertEqual(labels, controller.expected_job_labels(7, self.LABEL))
+
+    def test_rejects_an_unknown_target_label(self):
+        with self.assertRaisesRegex(controller.ControllerError, "not an exact trusted job label"):
+            self.validate(label="phpnomad-job-unknown")
+
+    def test_rejects_an_ambiguous_target_label(self):
+        jobs = completed_jobs()
+        with mock.patch.dict(controller.EXPECTED_JOBS, {"Duplicate trusted proof": self.LABEL}):
+            with self.assertRaisesRegex(controller.ControllerError, "not an exact trusted job label"):
+                self.validate(jobs=jobs)
+
+    def test_rejects_a_matching_trusted_job_that_has_not_completed(self):
+        jobs = completed_jobs()
+        self.target(jobs)["status"] = "in_progress"
+        with self.assertRaisesRegex(controller.ControllerError, "not completed successfully"):
+            self.validate(jobs=jobs)
+
+    def test_rejects_a_matching_trusted_job_that_failed(self):
+        jobs = completed_jobs()
+        self.target(jobs)["conclusion"] = "failure"
+        with self.assertRaisesRegex(controller.ControllerError, "not completed successfully"):
+            self.validate(jobs=jobs)
+
+    def test_rejects_completed_trusted_label_drift(self):
+        jobs = completed_jobs()
+        self.target(jobs)["labels"] = ["self-hosted"]
+        with self.assertRaisesRegex(controller.ControllerError, "exact denial-control labels"):
+            self.validate(jobs=jobs)
+
+    def test_rejects_another_queued_trusted_job_with_the_same_labels(self):
+        jobs = completed_jobs()
+        jobs[0]["status"] = "queued"
+        jobs[0]["labels"] = controller.expected_job_labels(7, self.LABEL)
+        with self.assertRaisesRegex(controller.ControllerError, "still queued"):
+            self.validate(jobs=jobs)
+
+    def test_rejects_a_hostile_job_from_another_run(self):
+        job = exact_hostile_job()
+        job["run_id"] = 13
+        with self.assertRaisesRegex(controller.ControllerError, "does not belong"):
+            self.validate(hostile_job=job)
+
+    def test_rejects_hostile_run_identity_drift_at_entry(self):
+        run = exact_hostile_run()
+        run["workflow_id"] = controller.WORKFLOW_ID
+        with self.assertRaisesRegex(controller.ControllerError, "workflow ID"):
+            self.validate(hostile_run=run)
+
+    def test_rejects_another_hostile_job_name(self):
+        job = exact_hostile_job()
+        job["name"] = "Another job"
+        with self.assertRaisesRegex(controller.ControllerError, "exact proof control"):
+            self.validate(hostile_job=job)
+
+    def test_rejects_a_hostile_job_that_is_not_queued(self):
+        job = exact_hostile_job()
+        job["status"] = "in_progress"
+        with self.assertRaisesRegex(controller.ControllerError, "is not queued"):
+            self.validate(hostile_job=job)
+
+    def test_rejects_a_hostile_job_with_a_conclusion(self):
+        job = exact_hostile_job()
+        job["conclusion"] = "failure"
+        with self.assertRaisesRegex(controller.ControllerError, "is not queued"):
+            self.validate(hostile_job=job)
+
+    def test_rejects_every_existing_hostile_assignment_field(self):
+        for field, value in {
+            "runner_id": 44,
+            "runner_name": "another-runner",
+            "runner_group_id": 1,
+            "runner_group_name": "Default",
+        }.items():
+            with self.subTest(field=field):
+                job = exact_hostile_job()
+                job[field] = value
+                with self.assertRaisesRegex(controller.ControllerError, "already has a runner"):
+                    self.validate(hostile_job=job)
+
+    def test_rejects_hostile_label_drift(self):
+        job = exact_hostile_job()
+        job["labels"] = ["self-hosted"]
+        with self.assertRaisesRegex(controller.ControllerError, "exact denial-control labels"):
+            self.validate(hostile_job=job)
 
 
 class AssignmentTest(unittest.TestCase):
@@ -349,6 +697,77 @@ class CleanupTest(unittest.TestCase):
         diagnostics.assert_called_once()
         destroy.assert_called_once_with("phpnomad-jit-1-1")
         remove.assert_called_once_with(mock.ANY, "phpnomad-jit-1-2")
+
+    def test_denial_observation_failure_stops_listener_and_runs_exact_cleanup(self):
+        github = mock.Mock(spec=controller.GitHub)
+        github.jobs.return_value = completed_jobs()
+        github.run.return_value = exact_hostile_run()
+        github.job.return_value = exact_hostile_job()
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = -15
+        runner = {
+            "id": 44,
+            "name": "phpnomad-jit-7-11",
+            "status": "online",
+            "busy": False,
+            "labels": [
+                {"name": label}
+                for label in controller.expected_job_labels(7, "phpnomad-job-missing-sibling-contract")
+            ],
+        }
+        completed = subprocess.CompletedProcess(["lxc"], 0, "", "")
+        run = exact_run()
+        run["run_attempt"] = 1
+        denial = {
+            "run_id": 12,
+            "job_id": 90,
+            "job_label": "phpnomad-job-missing-sibling-contract",
+        }
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            controller, "guarded_jit_config", return_value="one-use-config"
+        ) as guarded, mock.patch.object(controller, "run_command", return_value=completed), mock.patch.object(
+            controller, "validate_guest_config"
+        ), mock.patch.object(controller, "wait_for_guest_agent"), mock.patch.object(
+            controller.subprocess, "Popen", return_value=process
+        ), mock.patch.object(
+            controller, "wait_for_runner", side_effect=[runner, None]
+        ), mock.patch.object(
+            controller, "observe_denied_assignment", side_effect=controller.ControllerError("hostile assigned")
+        ), mock.patch.object(
+            controller, "collect_diagnostics", return_value=True
+        ) as diagnostics, mock.patch.object(
+            controller, "destroy_guest"
+        ) as destroy, mock.patch.object(
+            controller, "remove_registration", return_value=44
+        ) as remove, mock.patch.object(
+            controller, "instance_exists", return_value=False
+        ):
+            with self.assertRaisesRegex(controller.ControllerError, "hostile assigned"):
+                controller.run_guest(
+                    github,
+                    run,
+                    7,
+                    11,
+                    None,
+                    SHA,
+                    pathlib.Path(directory),
+                    2400,
+                    denial,
+                )
+
+        process.terminate.assert_called_once_with()
+        guarded.assert_called_once_with(
+            github,
+            run,
+            SHA,
+            "phpnomad-jit-7-11",
+            controller.expected_job_labels(7, "phpnomad-job-missing-sibling-contract"),
+        )
+        diagnostics.assert_called_once_with("phpnomad-jit-7-11", mock.ANY)
+        destroy.assert_called_once_with("phpnomad-jit-7-11")
+        remove.assert_called_once_with(github, "phpnomad-jit-7-11")
 
 
 if __name__ == "__main__":
